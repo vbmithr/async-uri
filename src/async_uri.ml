@@ -29,6 +29,7 @@ let verify_host conn = function
    the pipe through a Unix pipe, which costs an extra scheduler cycle and two
    syscalls per chunk; {!Chunk_reader} consumes the pipe directly. *)
 module Chunk_reader = Chunk_reader
+module Ssl_fd = Ssl_fd
 
 let ssl_connect
       ~wrap
@@ -104,6 +105,63 @@ let ssl_connect_chunks =
     ~close_finished:Chunk_reader.close_finished
 ;;
 
+(* TLS through OpenSSL on the socket itself ({!Ssl_fd}): the decrypted bytes
+   are read straight into the {!Chunk_reader}'s buffer, with no pipe and no
+   string between OpenSSL and the consumer. Sending still goes through a
+   [Writer.of_pipe], whose pipe a pump drains into [SSL_write]: connections
+   here send little. *)
+let write_chunk ssl app_to_ssl chunk =
+  Ssl_fd.write_all ssl chunk
+  >>| function
+  | Ok () -> ()
+  | Error msg ->
+    Lo.debug (fun m -> m "TLS write failed: %s" msg);
+    Pipe.close_read app_to_ssl
+;;
+
+let pump_writes ssl app_to_ssl =
+  Pipe.iter app_to_ssl ~f:(write_chunk ssl app_to_ssl)
+  >>| fun () -> Ssl_fd.shutdown ssl
+;;
+
+let direct_established ssl r w =
+  let app_to_ssl, client_w = Pipe.create () in
+  Writer.of_pipe (Info.createf "ssl_w") client_w
+  >>= fun (client_w, `Closed_and_flushed_downstream flushed) ->
+  let client_r = Chunk_reader.of_ssl ssl in
+  Monitor.detach_and_iter_errors
+    (Writer.monitor w)
+    ~f:(Monitor.send_exn (Writer.monitor client_w));
+  don't_wait_for (pump_writes ssl app_to_ssl);
+  don't_wait_for (Chunk_reader.close_finished client_r >>= fun () -> Reader.close r);
+  don't_wait_for (Writer.close_finished client_w >>= fun () -> Writer.close w);
+  return (Some (Ssl_fd.info ssl), flushed, client_r, client_w)
+;;
+
+let ssl_connect_direct
+      ?ca_file
+      ?ktls
+      ?(timeout = Time_ns.Span.of_int_sec 5)
+      url
+      r
+      w
+  =
+  let hostname =
+    Option.value_exn
+      ~message:"TLS URL has no host to verify the certificate against"
+      (Uri.host url)
+  in
+  let close_transport () = Deferred.all_unit [ Reader.close r; Writer.close w ] in
+  match Ssl_fd.create ?ca_file ?ktls (Reader.fd r) ~hostname with
+  | exception exn -> close_transport () >>= fun () -> raise exn
+  | ssl ->
+    Clock_ns.with_timeout timeout (Ssl_fd.handshake ssl)
+    >>= (function
+     | `Timeout -> close_transport () >>= fun () -> failwith "SSL handshake timeout"
+     | `Result (Error msg) -> close_transport () >>= fun () -> failwith msg
+     | `Result (Ok ()) -> direct_established ssl r w)
+;;
+
 module T = struct
   module Address = Uri_sexp
 
@@ -150,7 +208,7 @@ let scoped_interrupt = function
 ;;
 
 let connect_gen
-      ~(create : ?ssl:Ssl.Connection.t -> _ -> _ -> _ -> _)
+      ~(create : ?tls:'tls -> _ -> _ -> _ -> _)
       ~of_reader
       ~tls
       ?socket
@@ -186,11 +244,11 @@ let connect_gen
   match is_tls_url url with
   | false -> return (create s (of_reader r) w)
   | true ->
-    tls timeout url r w >>= fun (ssl, _flushed, r, w) -> return (create ~ssl s r w)
+    tls timeout url r w >>= fun (tls, _flushed, r, w) -> return (create ~tls s r w)
 ;;
 
 let with_connection_gen
-      ~(create : ?ssl:Ssl.Connection.t -> _ -> _ -> _ -> _)
+      ~(create : ?tls:'tls -> _ -> _ -> _ -> _)
       ~of_reader
       ~close_reader
       ~tls
@@ -224,9 +282,9 @@ let with_connection_gen
             | false -> f (create s (of_reader r) w)
             | true ->
               tls timeout url r w
-              >>= fun (ssl, _flushed, r, w) ->
+              >>= fun (tls, _flushed, r, w) ->
               Monitor.protect
-                (fun () -> f (create ~ssl s r w))
+                (fun () -> f (create ~tls s r w))
                 ~finally:(fun () ->
                   (* Do not wait for close to be finished, writer inner
                      monitor could be stuck etc. *)
@@ -238,7 +296,7 @@ let with_connection_gen
       Deferred.unit)
 ;;
 
-let reader_create ?ssl s r w : t = create ?ssl s r w
+let reader_create ?tls s r w : t = create ?ssl:tls s r w
 
 let reader_tls ?version ?options ?ca_file timeout url r w =
   ssl_connect_reader ?version ?options ?ca_file ?timeout url r w
@@ -300,24 +358,37 @@ let with_connection
 ;;
 
 module Chunked = struct
+  type tls_info = Ssl_fd.info =
+    { version : string
+    ; cipher : string
+    ; ktls_recv : bool
+    }
+
   type t =
     { s : ([ `Active ], Socket.Address.Inet.t) Socket.t
-    ; ssl : Ssl.Connection.t option
+    ; tls : tls_info option
     ; r : Chunk_reader.t
     ; w : Writer.t
     }
 
-  let create ?ssl s r w = { s; ssl; r; w }
+  let create ?tls s r w =
+    let tls = Option.join tls in
+    { s; tls; r; w }
+  ;;
 
-  let tls ?version ?options ?ca_file timeout url r w =
-    ssl_connect_chunks ?version ?options ?ca_file ?timeout url r w
+  let tls ?(engine = `Direct) ?ca_file ?ktls timeout url r w =
+    match engine with
+    | `Direct -> ssl_connect_direct ?ca_file ?ktls ?timeout url r w
+    | `Async_ssl ->
+      ssl_connect_chunks ?ca_file ?timeout url r w
+      >>| fun (_conn, flushed, r, w) -> None, flushed, r, w
   ;;
 
   let connect
-        ?version
-        ?options
+        ?engine
         ?ca_file
-      ?socket
+        ?ktls
+        ?socket
         ?buffer_age_limit
         ?interrupt
         ?reader_buffer_size
@@ -325,11 +396,11 @@ module Chunked = struct
         ?timeout
         ?time_source
         url
-  =
+    =
     connect_gen
       ~create
       ~of_reader:Chunk_reader.of_reader
-      ~tls:(tls ?version ?options ?ca_file)
+      ~tls:(tls ?engine ?ca_file ?ktls)
       ?socket
       ?buffer_age_limit
       ?interrupt
@@ -338,13 +409,13 @@ module Chunked = struct
       ?timeout
       ?time_source
       url
-;;
+  ;;
 
   let with_connection
-        ?version
-        ?options
+        ?engine
         ?ca_file
-      ?buffer_age_limit
+        ?ktls
+        ?buffer_age_limit
         ?interrupt
         ?reader_buffer_size
         ?writer_buffer_size
@@ -352,12 +423,12 @@ module Chunked = struct
         ?time_source
         url
         f
-  =
+    =
     with_connection_gen
       ~create
       ~of_reader:Chunk_reader.of_reader
       ~close_reader:Chunk_reader.close
-      ~tls:(tls ?version ?options ?ca_file)
+      ~tls:(tls ?engine ?ca_file ?ktls)
       ?buffer_age_limit
       ?interrupt
       ?reader_buffer_size
@@ -366,7 +437,7 @@ module Chunked = struct
       ?time_source
       url
       f
-;;
+  ;;
 end
 
 let listen_ssl

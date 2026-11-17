@@ -3,4 +3,25 @@
  (public_name async-uri)
  (preprocess
   (pps ppx_jane))
- (libraries logs uri-sexp uri.services core async async_ssl))
+ (foreign_stubs
+  (language c)
+  (names ssl_fd_stubs)
+  (flags
+   :standard
+   (:include c_flags.sexp)))
+ (c_library_flags
+  (:include c_library_flags.sexp))
+ (libraries logs uri-sexp uri.services core core_unix async async_ssl))
+
+; OpenSSL for the direct-socket TLS engine (ssl_fd_stubs.c). The same libssl as
+; async_ssl's, so a process loads one series.
+
+(rule
+ (with-stdout-to
+  c_flags.sexp
+  (system "echo '('; pkg-config --cflags openssl; echo ')'")))
+
+(rule
+ (with-stdout-to
+  c_library_flags.sexp
+  (system "echo '('; pkg-config --libs openssl; echo ')'")))

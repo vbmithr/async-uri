@@ -29,7 +29,10 @@ TLS, TLS will be used.")
   uri
   uri-sexp
   (core (>= v0.17))
+  (core_unix (>= v0.17))
   (async (>= v0.17))
+  conf-pkg-config
+  conf-libssl
   (async_ssl (>= v0.17))
   (alcotest :with-test)
   (alcotest-async :with-test))

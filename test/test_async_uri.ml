@@ -279,6 +279,71 @@ let server_closes () =
       >>| fun n -> Alcotest.(check int) "bytes before the server closed" 5 n))
 ;;
 
+(* The same refusals from the direct engine, which does its own verification:
+   the check that matters most. *)
+let chunked_connect ?ca_file url =
+  Monitor.try_with ~extract_exn:true (fun () -> Async_uri.Chunked.connect ?ca_file url)
+  >>= function
+  | Ok (conn : Async_uri.Chunked.t) ->
+    Writer.close conn.w >>= fun () -> Chunks.close conn.r >>| fun () -> Ok ()
+  | Error exn -> return (Error (Exn.to_string exn))
+;;
+
+let direct_right_name () =
+  with_server ~cert:"localhost" (fun url ->
+    Async_uri.Chunked.connect ~ca_file:"ca.pem" url
+    >>= fun conn ->
+    (match conn.tls with
+     | None -> Alcotest.fail "no TLS info from the direct engine"
+     | Some info ->
+       if String.is_empty info.version || String.is_empty info.cipher
+       then Alcotest.fail "empty TLS version or cipher");
+    Writer.close conn.w >>= fun () -> Chunks.close conn.r)
+;;
+
+let direct_wrong_name () =
+  with_server ~cert:"wrong" (fun url ->
+    chunked_connect ~ca_file:"ca.pem" url
+    >>| check_refused "wrong.example for localhost" ~mentioning:"not valid for localhost")
+;;
+
+let direct_untrusted_root () =
+  with_server ~cert:"localhost" (fun url ->
+    chunked_connect url
+    >>| check_refused "no test CA" ~mentioning:"certificate verify failed")
+;;
+
+(* A certificate for [localhost] does not vouch for an address. *)
+let direct_ip_host () =
+  with_server ~cert:"localhost" (fun url ->
+    let url = Uri.with_host url (Some "127.0.0.1") in
+    chunked_connect ~ca_file:"ca.pem" url
+    >>| function
+    | Ok () -> Alcotest.fail "a certificate for localhost was accepted for 127.0.0.1"
+    | Error _ -> ())
+;;
+
+(* Not a TLS server at all: the handshake must end, not hang. *)
+let direct_not_tls () =
+  Tcp.Server.create
+    ~on_handler_error:`Ignore
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    (fun _ r w ->
+       Writer.write w "HTTP/1.1 400 Bad Request\r\n\r\n";
+       Writer.close w >>= fun () -> Reader.close r)
+  >>= fun server ->
+  let port = Tcp.Server.listening_on server in
+  Monitor.protect
+    (fun () ->
+       chunked_connect
+         ~ca_file:"ca.pem"
+         (Uri.make ~scheme:"https" ~host:"localhost" ~port ())
+       >>| function
+       | Ok () -> Alcotest.fail "a plain-text server was accepted as TLS"
+       | Error _ -> ())
+    ~finally:(fun () -> Tcp.Server.close server)
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -297,6 +362,13 @@ let () =
            ; Alcotest_async.test_case "close" `Quick close_ends_a_pending_read
            ; Alcotest_async.test_case "tls round trip" `Quick tls_chunks_round_trip
            ; Alcotest_async.test_case "server closes" `Quick server_closes
+           ] )
+       ; ( "direct engine"
+         , [ Alcotest_async.test_case "right name" `Quick direct_right_name
+           ; Alcotest_async.test_case "wrong name" `Quick direct_wrong_name
+           ; Alcotest_async.test_case "untrusted root" `Quick direct_untrusted_root
+           ; Alcotest_async.test_case "IP host" `Quick direct_ip_host
+           ; Alcotest_async.test_case "not TLS" `Quick direct_not_tls
            ] )
        ; ( "interrupt"
          , [ Alcotest_async.test_case

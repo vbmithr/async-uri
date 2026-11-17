@@ -18,6 +18,12 @@ val of_reader : Reader.t -> t
     buffer size, 64 KiB by default; it grows to the largest unconsumed run. *)
 val of_string_pipe : ?size:int -> string Pipe.Reader.t -> t
 
+(** Decrypted data of a client TLS connection read straight off the socket,
+    through OpenSSL, into the reader's own buffer: no pipe, no per-chunk
+    string. [size] is the initial buffer size. Closing the reader ends a read
+    waiting on the socket only once the socket itself is closed. *)
+val of_ssl : ?size:int -> Ssl_fd.t -> t
+
 (** As {!Async.Reader.read_one_chunk_at_a_time}. The chunk handed to
     [handle_chunk] is only valid during the call. At most one call may be
     pending at a time. *)

@@ -1,12 +1,19 @@
 open! Core
 open Async
 
+type feed =
+  | Strings of string Pipe.Reader.t
+  | Tls of Ssl_fd.t
+
 type source =
-  { pipe : string Pipe.Reader.t
+  { feed : feed
   ; mutable buf : Bigstring.t
   ; mutable pos : int (* first unconsumed byte *)
   ; mutable len : int (* unconsumed bytes *)
   ; mutable total : int (* bytes ever received from the pipe *)
+  ; mutable drained : bool
+      (* TLS: the last read emptied OpenSSL, so the next one waits for the socket
+         first instead of finding it empty with a read() that fails *)
   ; closed : unit Ivar.t
   }
 
@@ -16,9 +23,13 @@ type t =
 
 let of_reader r = Fd r
 
-let of_string_pipe ?(size = 65536) pipe =
-  Pipe { pipe; buf = Bigstring.create size; pos = 0; len = 0; total = 0; closed = Ivar.create () }
+let of_feed ?(size = 65536) feed =
+  Pipe
+    { feed; buf = Bigstring.create size; pos = 0; len = 0; total = 0; drained = false; closed = Ivar.create () }
 ;;
+
+let of_string_pipe ?size pipe = of_feed ?size (Strings pipe)
+let of_ssl ?size ssl = of_feed ?size (Tls ssl)
 
 (* Room for [extra] more bytes behind the unconsumed ones. The unconsumed tail
    (a partial frame, in practice) moves to the front; the buffer only grows
@@ -61,18 +72,81 @@ let eof_result s =
   | len -> `Eof_with_unconsumed_data (Bigstring.to_string s.buf ~pos:s.pos ~len)
 ;;
 
+(* OpenSSL hands out one record at a time, at most this much. *)
+let record_size = 16384
+
+let free s = Bigstring.length s.buf - s.pos - s.len
+
+let received s n =
+  s.len <- s.len + n;
+  s.total <- s.total + n
+;;
+
+(* Whatever OpenSSL has already buffered, decrypted or not: the socket will not
+   signal it again, so it is read now, not at the next readiness. *)
+let rec drain_pending s ssl =
+  if Ssl_fd.pending ssl
+  then (
+    if free s < record_size then make_room s ~extra:record_size;
+    match Ssl_fd.read ssl s.buf ~pos:(s.pos + s.len) ~len:(free s) with
+    | n when n > 0 ->
+      received s n;
+      drain_pending s ssl
+    | _ -> ())
+;;
+
+(* Read into the free space of the buffer; wait for the socket only when
+   OpenSSL has nothing to give. *)
+let rec refill_tls s ssl =
+  match s.drained with
+  | true ->
+    s.drained <- false;
+    Ssl_fd.wait_readable ssl >>= continue_tls s ssl
+  | false -> read_tls s ssl
+
+and read_tls s ssl =
+  if free s < record_size then make_room s ~extra:record_size;
+  match Ssl_fd.read ssl s.buf ~pos:(s.pos + s.len) ~len:(free s) with
+  | n when n > 0 ->
+    received s n;
+    drain_pending s ssl;
+    s.drained <- true;
+    return `More
+  | 0 -> return `Eof
+  | code when code = Ssl_fd.want_read ->
+    Ssl_fd.wait_readable ssl >>= continue_tls s ssl
+  | _ -> Ssl_fd.wait_writable ssl >>= continue_tls s ssl
+
+and continue_tls s ssl = function
+  | `Ready -> read_tls s ssl
+  | `Closed -> return `Eof
+;;
+
+let refill_strings s pipe =
+  Pipe.read' pipe
+  >>| function
+  | `Eof -> `Eof
+  | `Ok q ->
+    Queue.iter q ~f:(append s);
+    `More
+;;
+
+let refill s =
+  match s.feed with
+  | Strings pipe -> refill_strings s pipe
+  | Tls ssl -> refill_tls s ssl
+;;
+
 (* [need] is how many unconsumed bytes the consumer asked for before being
    called again. *)
 let rec read_chunks s ~handle_chunk ~need =
   if s.len > 0 && s.len >= need
   then dispatch s ~handle_chunk
   else (
-    Pipe.read' s.pipe
+    refill s
     >>= function
     | `Eof -> return (eof_result s)
-    | `Ok q ->
-      Queue.iter q ~f:(append s);
-      read_chunks s ~handle_chunk ~need)
+    | `More -> read_chunks s ~handle_chunk ~need)
 
 and dispatch s ~handle_chunk =
   handle_chunk s.buf ~pos:s.pos ~len:s.len
@@ -104,7 +178,9 @@ let read_one_chunk_at_a_time t ~handle_chunk =
 let close = function
   | Fd r -> Reader.close r
   | Pipe s ->
-    Pipe.close_read s.pipe;
+    (match s.feed with
+     | Strings pipe -> Pipe.close_read pipe
+     | Tls _ -> ());
     Ivar.fill_if_empty s.closed ();
     Deferred.unit
 ;;

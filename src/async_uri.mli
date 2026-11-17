@@ -46,23 +46,41 @@ val with_connection
   -> (t -> 'a Deferred.t)
   -> 'a Deferred.t
 
+module Ssl_fd = Ssl_fd
+
 (** The same connections with a {!Chunk_reader.t} in place of the [Reader.t].
-    Over TLS the decrypted bytes then reach the consumer without the Unix pipe
-    [Reader.of_pipe] puts in between (one scheduler cycle and two syscalls per
-    network packet saved). The writing side is unchanged. Same certificate
-    rules as {!connect}. *)
+
+    Over TLS, [`Direct] (the default) runs OpenSSL on the socket itself and
+    reads the decrypted bytes straight into the reader's buffer; [`Async_ssl]
+    goes through async_ssl's pipes and the engine of {!connect}. Either way
+    the Unix pipe [Reader.of_pipe] puts in {!connect}'s way (one scheduler
+    cycle and two syscalls per network packet) is gone; [`Direct] also drops
+    async_ssl's string copies and pipe hops. The writing side goes through
+    a [Writer.of_pipe] in both.
+
+    Certificate rules as {!connect}'s: the chain must reach a trusted root
+    ([ca_file] when given, the system store otherwise) and be valid for the
+    URL's host. [`Direct] accepts TLS 1.2 and later; [ktls] asks OpenSSL for
+    kernel TLS, where the build and the kernel allow it ([tls.ktls_recv] says
+    whether it took). *)
 module Chunked : sig
+  type tls_info = Ssl_fd.info =
+    { version : string
+    ; cipher : string
+    ; ktls_recv : bool
+    }
+
   type t =
     { s : ([ `Active ], Socket.Address.Inet.t) Socket.t
-    ; ssl : Ssl.Connection.t option
+    ; tls : tls_info option (** [None] for plain TCP and for [`Async_ssl]. *)
     ; r : Chunk_reader.t
     ; w : Writer.t
     }
 
   val connect
-    :  ?version:Async_ssl.Version.t
-    -> ?options:Async_ssl.Opt.t list
+    :  ?engine:[ `Direct | `Async_ssl ]
     -> ?ca_file:string
+    -> ?ktls:bool
     -> ?socket:([ `Unconnected ], Socket.Address.Inet.t) Socket.t
     -> ?buffer_age_limit:[ `At_most of Time_float.Span.t | `Unlimited ]
     -> ?interrupt:unit Deferred.t
@@ -74,9 +92,9 @@ module Chunked : sig
     -> t Deferred.t
 
   val with_connection
-    :  ?version:Async_ssl.Version.t
-    -> ?options:Async_ssl.Opt.t list
+    :  ?engine:[ `Direct | `Async_ssl ]
     -> ?ca_file:string
+    -> ?ktls:bool
     -> ?buffer_age_limit:[ `At_most of Time_float.Span.t | `Unlimited ]
     -> ?interrupt:unit Deferred.t
     -> ?reader_buffer_size:int
