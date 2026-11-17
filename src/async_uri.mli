@@ -9,6 +9,8 @@ type t =
   ; w : Writer.t
   }
 
+module Chunk_reader = Chunk_reader
+
 val is_tls_url : Uri.t -> bool
 
 (** For a TLS URL, the server's certificate must chain to a trusted root
@@ -43,6 +45,48 @@ val with_connection
   -> Uri.t
   -> (t -> 'a Deferred.t)
   -> 'a Deferred.t
+
+(** The same connections with a {!Chunk_reader.t} in place of the [Reader.t].
+    Over TLS the decrypted bytes then reach the consumer without the Unix pipe
+    [Reader.of_pipe] puts in between (one scheduler cycle and two syscalls per
+    network packet saved). The writing side is unchanged. Same certificate
+    rules as {!connect}. *)
+module Chunked : sig
+  type t =
+    { s : ([ `Active ], Socket.Address.Inet.t) Socket.t
+    ; ssl : Ssl.Connection.t option
+    ; r : Chunk_reader.t
+    ; w : Writer.t
+    }
+
+  val connect
+    :  ?version:Async_ssl.Version.t
+    -> ?options:Async_ssl.Opt.t list
+    -> ?ca_file:string
+    -> ?socket:([ `Unconnected ], Socket.Address.Inet.t) Socket.t
+    -> ?buffer_age_limit:[ `At_most of Time_float.Span.t | `Unlimited ]
+    -> ?interrupt:unit Deferred.t
+    -> ?reader_buffer_size:int
+    -> ?writer_buffer_size:int
+    -> ?timeout:Time_ns.Span.t
+    -> ?time_source:Time_source.t
+    -> Uri.t
+    -> t Deferred.t
+
+  val with_connection
+    :  ?version:Async_ssl.Version.t
+    -> ?options:Async_ssl.Opt.t list
+    -> ?ca_file:string
+    -> ?buffer_age_limit:[ `At_most of Time_float.Span.t | `Unlimited ]
+    -> ?interrupt:unit Deferred.t
+    -> ?reader_buffer_size:int
+    -> ?writer_buffer_size:int
+    -> ?timeout:Time_ns.Span.t
+    -> ?time_source:Time_source.t
+    -> Uri.t
+    -> (t -> 'a Deferred.t)
+    -> 'a Deferred.t
+end
 
 module Persistent : Persistent_connection_kernel.S with type conn := t
 

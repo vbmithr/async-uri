@@ -6,13 +6,13 @@
 open Core
 open Async
 
-let with_server ~cert f =
+let with_server ?(handler = fun _addr _conn _r _w -> Deferred.unit) ~cert f =
   Async_uri.listen_ssl
     ~crt_file:(cert ^ ".pem")
     ~key_file:(cert ^ ".key")
     ~on_handler_error:`Ignore
     Tcp.Where_to_listen.of_port_chosen_by_os
-    (fun _addr _conn _r _w -> Deferred.unit)
+    handler
   >>= fun server ->
   let port = Tcp.Server.listening_on server in
   Monitor.protect
@@ -152,6 +152,133 @@ let still_interrupts () =
   | `Timeout -> Alcotest.fail "the interrupt did not stop the connect"
 ;;
 
+(* {1 Chunk_reader} *)
+
+module Chunks = Async_uri.Chunk_reader
+
+let pipe_reader ?size strings =
+  let r, w = Pipe.create () in
+  List.iter strings ~f:(Pipe.write_without_pushback w);
+  Pipe.close w;
+  Chunks.of_string_pipe ?size r
+;;
+
+(* A consumer that asks for [need] bytes before it is called again sees whole
+   runs, whatever the fragmentation. *)
+let trickle strings =
+  let r, w = Pipe.create () in
+  let write s = Pipe.write w s >>= fun () -> after (Time_float.Span.of_ms 5.) in
+  don't_wait_for (Deferred.List.iter ~how:`Sequential strings ~f:write >>| fun () -> Pipe.close w);
+  Chunks.of_string_pipe r
+;;
+
+let waits_for_need () =
+  let seen = ref [] in
+  let handle_chunk buf ~pos ~len =
+    seen := Bigstring.To_string.sub buf ~pos ~len :: !seen;
+    match len < 4 with
+    | true -> return (`Consumed (0, `Need 4))
+    | false -> return (`Stop_consumed ((), 4))
+  in
+  Chunks.read_one_chunk_at_a_time
+    (trickle [ "a"; "bc"; "def"; "g" ])
+    ~handle_chunk
+  >>| function
+  | `Stopped () ->
+    Alcotest.(check (list string)) "runs seen" [ "abcdef"; "a" ] !seen
+  | _ -> Alcotest.fail "not stopped"
+;;
+
+let eof_with_unconsumed () =
+  let handle_chunk _ ~pos:_ ~len:_ = return (`Consumed (1, `Need_unknown)) in
+  Chunks.read_one_chunk_at_a_time (pipe_reader [ "ab"; "c" ]) ~handle_chunk
+  >>| function
+  | `Eof_with_unconsumed_data rest -> Alcotest.(check string) "tail" "bc" rest
+  | `Eof -> Alcotest.fail "no tail"
+  | `Stopped _ -> Alcotest.fail "stopped"
+;;
+
+(* The buffer grows past its initial size and a tail survives the move. *)
+let grows () =
+  let big = String.make 200_000 'x' in
+  let total = ref 0 in
+  let handle_chunk _ ~pos:_ ~len =
+    total := !total + len;
+    return `Continue
+  in
+  Chunks.read_one_chunk_at_a_time (pipe_reader ~size:16 [ "head"; big; "tail" ]) ~handle_chunk
+  >>| function
+  | `Eof ->
+    Alcotest.(check int) "all bytes" (String.length big + 8) !total
+  | _ -> Alcotest.fail "expected Eof"
+;;
+
+let bytes_read_counts () =
+  let r = pipe_reader [ "abc"; "de" ] in
+  Chunks.read_one_chunk_at_a_time r ~handle_chunk:(fun _ ~pos:_ ~len:_ -> return `Continue)
+  >>| fun _ ->
+  Alcotest.(check int) "bytes" 5 (Int63.to_int_exn (Chunks.bytes_read r))
+;;
+
+let close_ends_a_pending_read () =
+  let pipe_r, _pipe_w = Pipe.create () in
+  let r = Chunks.of_string_pipe pipe_r in
+  let read =
+    Chunks.read_one_chunk_at_a_time r ~handle_chunk:(fun _ ~pos:_ ~len:_ ->
+      return `Continue)
+  in
+  Chunks.close r
+  >>= fun () ->
+  read
+  >>| function
+  | `Eof -> Alcotest.(check bool) "closed" true (Chunks.is_closed r)
+  | _ -> Alcotest.fail "expected Eof"
+;;
+
+(* Over TLS: an echo server, read back through [Chunked]. *)
+let echo _addr _conn r w =
+  Pipe.transfer_id (Reader.pipe r) (Writer.pipe w) >>= fun () -> Writer.close w
+;;
+
+let tls_chunks_round_trip () =
+  with_server ~handler:echo ~cert:"localhost" (fun url ->
+    Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { r; w; _ } ->
+      let message = String.init 100_000 ~f:(fun i -> Char.of_int_exn (97 + (i mod 26))) in
+      Writer.write w message;
+      let got = Buffer.create 100_000 in
+      let handle_chunk buf ~pos ~len =
+        Buffer.add_string got (Bigstring.To_string.sub buf ~pos ~len);
+        match Buffer.length got >= String.length message with
+        | true -> return (`Stop_consumed ((), len))
+        | false -> return `Continue
+      in
+      Chunks.read_one_chunk_at_a_time r ~handle_chunk
+      >>| function
+      | `Stopped () -> Alcotest.(check string) "echo" message (Buffer.contents got)
+      | _ -> Alcotest.fail "connection ended early"))
+;;
+
+let hello_and_close _addr _conn _r w =
+  Writer.write w "hello";
+  Writer.flushed w >>= fun () -> after (Time_float.Span.of_ms 100.) >>= fun () -> Writer.close w
+;;
+
+(* A server that sends and hangs up: the data first, then end of file. *)
+let chunk_read_all r =
+  let n = ref 0 in
+  Chunks.read_one_chunk_at_a_time r ~handle_chunk:(fun _ ~pos:_ ~len ->
+    n := !n + len;
+    return `Continue)
+  >>| fun _ -> !n
+;;
+
+let server_closes () =
+  with_server ~handler:hello_and_close ~cert:"localhost" (fun url ->
+    Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { r; _ } ->
+      chunk_read_all r
+      >>| fun n -> Alcotest.(check int) "bytes before the server closed" 5 n))
+;;
+
 let () =
   don't_wait_for
     (Alcotest_async.run
@@ -161,6 +288,15 @@ let () =
            ; Alcotest_async.test_case "wrong name" `Quick wrong_name
            ; Alcotest_async.test_case "untrusted root" `Quick untrusted_root
            ; Alcotest_async.test_case "no host" `Quick no_host
+           ] )
+       ; ( "chunks"
+         , [ Alcotest_async.test_case "waits for need" `Quick waits_for_need
+           ; Alcotest_async.test_case "eof with unconsumed" `Quick eof_with_unconsumed
+           ; Alcotest_async.test_case "grows" `Quick grows
+           ; Alcotest_async.test_case "bytes read" `Quick bytes_read_counts
+           ; Alcotest_async.test_case "close" `Quick close_ends_a_pending_read
+           ; Alcotest_async.test_case "tls round trip" `Quick tls_chunks_round_trip
+           ; Alcotest_async.test_case "server closes" `Quick server_closes
            ] )
        ; ( "interrupt"
          , [ Alcotest_async.test_case
