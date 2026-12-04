@@ -1,4 +1,4 @@
-(lang dune 3.10)
+(lang dune 3.18)
 
 (name async-uri)
 
@@ -12,6 +12,8 @@
 (maintainers "Vincent Bernardoff <vb@luminar.eu.org>")
 
 (license ISC)
+
+(maintenance_intent "(latest)")
 
 (documentation https://vbmithr.github.io/async-uri)
 

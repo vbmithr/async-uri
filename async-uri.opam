@@ -14,7 +14,7 @@ doc: "https://vbmithr.github.io/async-uri"
 bug-reports: "https://github.com/vbmithr/async-uri/issues"
 depends: [
   "ocaml"
-  "dune" {>= "3.10"}
+  "dune" {>= "3.18"}
   "logs"
   "ppx_jane"
   "uri"
@@ -44,3 +44,4 @@ build: [
   ]
 ]
 dev-repo: "git+https://github.com/vbmithr/async-uri.git"
+x-maintenance-intent: ["(latest)"]
