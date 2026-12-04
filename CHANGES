@@ -1,3 +1,22 @@
+0.6.0 2026-12-04 Paris
+----------------------
+
+- Add `Async_uri.Chunked`: `connect` and `with_connection` that give a
+  `Chunk_reader.t` in place of the `Reader.t`. `Reader.of_pipe` puts a Unix
+  pipe in the way of every decrypted packet (one more scheduler cycle and two
+  syscalls); `Chunk_reader` has the chunk interface of
+  `Reader.read_one_chunk_at_a_time` over a reused buffer instead.
+- Over TLS, `Chunked` runs OpenSSL on the non-blocking socket itself
+  (`~engine:`Direct`, the default; small C stubs, `Ssl_fd`) and reads the
+  decrypted bytes straight into the reader's buffer. The chain must reach a
+  trusted root (`?ca_file`, or the system store) and be valid for the URL's
+  host. `~engine:`Async_ssl` keeps async_ssl's pipes, and `?ktls` asks OpenSSL
+  for kernel TLS. The negotiated version, cipher and kTLS state are in `tls`.
+- `connect` and `with_connection` are unchanged and share one implementation
+  with the chunked ones.
+- Build against OpenSSL 3.x and 4.x. New dependencies: `core_unix`,
+  `conf-pkg-config` and `conf-libssl`.
+
 0.5.0 2026-11-02 Paris
 ----------------------
 
