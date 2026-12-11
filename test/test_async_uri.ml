@@ -279,6 +279,49 @@ let server_closes () =
       >>| fun n -> Alcotest.(check int) "bytes before the server closed" 5 n))
 ;;
 
+(* The server hangs up and the client goes on writing: the socket refuses the
+   writes (EPIPE). That is the connection ending, which the reader already
+   says; it must not escape to the monitor that connected, where whoever
+   connected inside a request handler gets it long after that handler
+   returned. *)
+let hang_up _addr _conn r w = Writer.close w >>= fun () -> Reader.close r
+
+let write_while_open (w : Writer.t) =
+  let block = String.make 16_384 'x' in
+  Deferred.repeat_until_finished 0 (fun n ->
+    if n >= 50 || Writer.is_closed w
+    then return (`Finished ())
+    else (
+      Writer.write w block;
+      after (Time_float.Span.of_ms 10.) >>| fun () -> `Repeat (n + 1)))
+;;
+
+let peer_hangs_up () =
+  with_server ~handler:hang_up ~cert:"localhost" (fun url ->
+    let escaped = ref [] in
+    Monitor.try_with
+      ~rest:(`Call (fun exn -> escaped := exn :: !escaped))
+      (fun () -> Async_uri.connect ~ca_file:"ca.pem" url)
+    >>= function
+    | Error exn -> Alcotest.failf "connect: %s" (Exn.to_string exn)
+    | Ok (conn : Async_uri.t) ->
+      Reader.contents conn.r
+      >>= fun _ ->
+      write_while_open conn.w
+      >>= fun () ->
+      after (Time_float.Span.of_ms 200.)
+      >>= fun () ->
+      (match !escaped with
+       | [] -> ()
+       | exn :: _ ->
+         Alcotest.failf
+           "%d error(s) escaped, the first: %s"
+           (List.length !escaped)
+           (Exn.to_string exn));
+      Alcotest.(check bool) "the writer is closed" true (Writer.is_closed conn.w);
+      Reader.close conn.r)
+;;
+
 (* The same refusals from the direct engine, which does its own verification:
    the check that matters most. *)
 let chunked_connect ?ca_file url =
@@ -353,6 +396,7 @@ let () =
            ; Alcotest_async.test_case "wrong name" `Quick wrong_name
            ; Alcotest_async.test_case "untrusted root" `Quick untrusted_root
            ; Alcotest_async.test_case "no host" `Quick no_host
+           ; Alcotest_async.test_case "peer hangs up" `Quick peer_hangs_up
            ] )
        ; ( "chunks"
          , [ Alcotest_async.test_case "waits for need" `Quick waits_for_need

@@ -31,6 +31,18 @@ let verify_host conn = function
 module Chunk_reader = Chunk_reader
 module Ssl_fd = Ssl_fd
 
+(* A write that fails on the socket means the connection has ended: the peer
+   hung up (EPIPE, ECONNRESET), or the reader saw the end and closed the fd
+   while data was still queued. The caller learns that from its reader and
+   from the writer it holds being closed; raising it would send it to the
+   monitor that connected, which may have returned long ago, and where it
+   reads as a failure of whatever ran there. *)
+let end_on_socket_error ~socket ~app =
+  Monitor.detach_and_iter_errors (Writer.monitor socket) ~f:(fun exn ->
+    Lo.debug (fun m -> m "TLS socket write failed, closing: %a" Exn.pp exn);
+    don't_wait_for (Writer.close app))
+;;
+
 let ssl_connect
       ~wrap
       ~close_finished
@@ -81,9 +93,7 @@ let ssl_connect
        >>= fun client_r ->
        Writer.of_pipe (Info.createf "ssl_w") client_w
        >>= fun (client_w, `Closed_and_flushed_downstream flushed) ->
-       Monitor.detach_and_iter_errors
-         (Writer.monitor w)
-         ~f:(Monitor.send_exn (Writer.monitor client_w));
+       end_on_socket_error ~socket:w ~app:client_w;
        don't_wait_for (close_finished client_r >>= fun () -> Reader.close r);
        don't_wait_for (Writer.close_finished client_w >>= fun () -> Writer.close w);
        (Deferred.all_unit [ close_finished client_r; Writer.close_finished client_w ]
@@ -129,9 +139,7 @@ let direct_established ssl r w =
   Writer.of_pipe (Info.createf "ssl_w") client_w
   >>= fun (client_w, `Closed_and_flushed_downstream flushed) ->
   let client_r = Chunk_reader.of_ssl ssl in
-  Monitor.detach_and_iter_errors
-    (Writer.monitor w)
-    ~f:(Monitor.send_exn (Writer.monitor client_w));
+  end_on_socket_error ~socket:w ~app:client_w;
   don't_wait_for (pump_writes ssl app_to_ssl);
   don't_wait_for (Chunk_reader.close_finished client_r >>= fun () -> Reader.close r);
   don't_wait_for (Writer.close_finished client_w >>= fun () -> Writer.close w);

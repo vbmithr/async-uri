@@ -1,3 +1,11 @@
+Unreleased
+----------
+
+- A failed write on the TLS socket (the peer hung up: EPIPE, ECONNRESET)
+  closes the TLS writer, logged at debug, instead of raising to the monitor
+  that connected. That monitor may have returned long ago, and the reader
+  already reports the end of the connection.
+
 0.6.0 2026-12-04 Paris
 ----------------------
 
