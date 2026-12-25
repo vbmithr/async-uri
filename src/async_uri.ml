@@ -31,16 +31,30 @@ let verify_host conn = function
 module Chunk_reader = Chunk_reader
 module Ssl_fd = Ssl_fd
 
-(* A write that fails on the socket means the connection has ended: the peer
-   hung up (EPIPE, ECONNRESET), or the reader saw the end and closed the fd
-   while data was still queued. The caller learns that from its reader and
-   from the writer it holds being closed; raising it would send it to the
-   monitor that connected, which may have returned long ago, and where it
-   reads as a failure of whatever ran there. *)
-let end_on_socket_error ~socket ~app =
+(* What the socket gives, until its end. [Reader.pipe] then closes the fd, and [w],
+   which writes to the same one, has to go first: with data still to send, it would
+   report an fd closed behind its back, and take thirty seconds to close in
+   [Tcp.with_connection]. Nothing can be sent any more. *)
+let pipe_of_socket r w =
+  let from_socket, to_ssl = Pipe.create () in
+  upon (Reader.transfer r to_ssl) (fun () ->
+    if not (Pipe.is_closed to_ssl)
+    then don't_wait_for (Writer.close ~force_close:Deferred.unit w);
+    Reader.close r >>> fun () -> Pipe.close to_ssl);
+  from_socket
+;;
+
+(* The socket ends when the peer hangs up, be it seen by the reader or by a write
+   that fails (EPIPE, ECONNRESET). The caller learns that from its reader and from
+   the writer it holds being closed; raising it would send it to the monitor that
+   connected, which may have returned long ago, and where it reads as a failure of
+   whatever ran there. What [app] still has goes nowhere. *)
+let end_with_socket ~socket ~app =
+  let close w = don't_wait_for (Writer.close ~force_close:Deferred.unit w) in
   Monitor.detach_and_iter_errors (Writer.monitor socket) ~f:(fun exn ->
     Lo.debug (fun m -> m "TLS socket write failed, closing: %a" Exn.pp exn);
-    don't_wait_for (Writer.close app))
+    close socket);
+  upon (Writer.close_started socket) (fun () -> close app)
 ;;
 
 (* How long a connection that is closed has to send what was written before. A
@@ -48,7 +62,9 @@ let end_on_socket_error ~socket ~app =
 let send_timeout = Time_ns.Span.of_int_sec 5
 
 let close_when_sent ~sent socket =
-  Clock_ns.with_timeout send_timeout sent
+  Clock_ns.with_timeout
+    send_timeout
+    (Deferred.any_unit [ sent; Writer.close_finished socket ])
   >>| function
   | `Result () -> don't_wait_for (Writer.close socket)
   | `Timeout -> don't_wait_for (Writer.close ~force_close:Deferred.unit socket)
@@ -85,7 +101,7 @@ let ssl_connect
       r
       w
   =
-  let net_to_ssl = Reader.pipe r in
+  let net_to_ssl = pipe_of_socket r w in
   let ssl_to_net = Writer.pipe w in
   let sent = all_sent ssl_to_net in
   let app_to_ssl, client_w = Pipe.create () in
@@ -125,7 +141,7 @@ let ssl_connect
        >>= fun client_r ->
        Writer.of_pipe (Info.createf "ssl_w") client_w
        >>= fun (client_w, `Closed_and_flushed_downstream _) ->
-       end_on_socket_error ~socket:w ~app:client_w;
+       end_with_socket ~socket:w ~app:client_w;
        let reader_closed = close_finished client_r in
        let finished = close_after_sending ~app:client_w ~reader_closed ~sent r w in
        (Deferred.all_unit [ reader_closed; finished ]
@@ -171,7 +187,7 @@ let direct_established ssl r w =
   Writer.of_pipe (Info.createf "ssl_w") client_w
   >>= fun (client_w, `Closed_and_flushed_downstream _) ->
   let client_r = Chunk_reader.of_ssl ssl in
-  end_on_socket_error ~socket:w ~app:client_w;
+  end_with_socket ~socket:w ~app:client_w;
   let sent = pump_writes ssl app_to_ssl in
   let reader_closed = Chunk_reader.close_finished client_r in
   let finished = close_after_sending ~app:client_w ~reader_closed ~sent r w in
@@ -504,7 +520,7 @@ let listen_ssl
     listen_on
     (fun s socket_r socket_w ->
        let ssl_to_net = Writer.pipe socket_w in
-       let net_to_ssl = Reader.pipe socket_r in
+       let net_to_ssl = pipe_of_socket socket_r socket_w in
        let app_to_ssl, client_write = Pipe.create () in
        let client_read, ssl_to_app = Pipe.create () in
        Reader.of_pipe (Info.of_string "read_pipe") client_read

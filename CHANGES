@@ -6,6 +6,10 @@ Unreleased
   lost the last of them, or all. `with_connection` did the same when its
   function returned, and `listen_ssl` when a handler did.
 
+- When the peer hangs up while data is still to be sent over TLS,
+  `with_connection` and the handlers of `listen_ssl` end at once. They were
+  held for 30 seconds, and then raised "writer fd unexpectedly closed".
+
 - `Async_uri.Chunked` sees the end of a TLS stream that arrives together with
   the last of the data. When the peer then left its socket open, the reader
   waited for that socket for ever.
