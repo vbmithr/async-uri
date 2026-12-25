@@ -322,11 +322,103 @@ let peer_hangs_up () =
       Reader.close conn.r)
 ;;
 
+(* What is written before a connection is closed reaches the peer, whichever end
+   of it is closed, or both: the socket used to be closed as soon as TLS had been
+   given the bytes. A server that counts what it gets, until the end. *)
+let with_counting_server f =
+  let counts = Queue.create () in
+  let handler _addr _conn r _w =
+    Reader.contents r >>| fun s -> Queue.enqueue counts (String.length s)
+  in
+  with_server ~handler ~cert:"localhost" (fun url ->
+    f url
+    >>= fun connections ->
+    let rec wait tries =
+      if Queue.length counts = connections || tries = 0
+      then return (Queue.to_list counts)
+      else after (Time_float.Span.of_ms 10.) >>= fun () -> wait (tries - 1)
+    in
+    wait 150)
+;;
+
+let connections = 20
+
+let everything_arrives ~size send_and_close () =
+  with_counting_server (fun url ->
+    let data = String.make size 'x' in
+    Deferred.List.iter ~how:`Sequential (List.range 0 connections) ~f:(fun _ ->
+      send_and_close url data)
+    >>| fun () -> connections)
+  >>| fun counts ->
+  let expected = List.init connections ~f:(fun _ -> size) in
+  Alcotest.(check (list int)) "bytes on each connection" expected counts
+;;
+
+let send_and_close ?engine ~close_reader url data =
+  Async_uri.Chunked.connect ?engine ~ca_file:"ca.pem" url
+  >>= fun { r; w; _ } ->
+  Writer.write w data;
+  if close_reader then don't_wait_for (Chunks.close r);
+  Writer.close w
+;;
+
+let send_and_close_reader_engine url data =
+  Async_uri.connect ~ca_file:"ca.pem" url
+  >>= fun conn ->
+  Writer.write conn.w data;
+  Writer.close conn.w >>= fun () -> Reader.close conn.r
+;;
+
+(* The reader closed first, and the writer only after that. *)
+let send_and_close_reader_first ?engine url data =
+  Async_uri.Chunked.connect ?engine ~ca_file:"ca.pem" url
+  >>= fun { r; w; _ } ->
+  Writer.write w data;
+  Chunks.close r >>= fun () -> Writer.close w
+;;
+
+(* The reader only: over TLS as over TCP, there is one socket for both. *)
+let send_and_close_reader_only url data =
+  Async_uri.connect ~ca_file:"ca.pem" url
+  >>= fun conn ->
+  Writer.write conn.w data;
+  Reader.close conn.r >>= fun () -> Writer.close_finished conn.w
+;;
+
+module Address = struct
+  type t = Uri_sexp.t [@@deriving sexp_of]
+
+  let equal = Uri.equal
+end
+
+let send_and_close_persistent url data =
+  let connect url = Async_uri.connect ~ca_file:"ca.pem" url >>| Or_error.return in
+  let address =
+    (module Address : Persistent_connection_kernel.Address with type t = Uri.t)
+  in
+  let persistent =
+    Async_uri.Persistent.create ~server_name:"test" ~connect ~address (fun () ->
+      Deferred.Or_error.return url)
+  in
+  Async_uri.Persistent.connected persistent
+  >>= fun conn ->
+  Writer.write conn.w data;
+  Async_uri.Persistent.close persistent
+;;
+
 (* A TLS server that says goodbye (close_notify), which async_ssl's never does:
    [openssl s_server] answers an HTTP request with a page, and does so. *)
 let with_openssl_server f =
   let args =
-    [ "s_server"; "-www"; "-accept"; "0"; "-cert"; "localhost.pem"; "-key"; "localhost.key" ]
+    [ "s_server"
+    ; "-www"
+    ; "-accept"
+    ; "0"
+    ; "-cert"
+    ; "localhost.pem"
+    ; "-key"
+    ; "localhost.key"
+    ]
   in
   Process.create_exn ~prog:"openssl" ~args ()
   >>= fun server ->
@@ -353,7 +445,8 @@ let with_openssl_server f =
 let with_holding_proxy ?(altered = Fn.id) ~hold ~port f =
   let handler _addr r w =
     Tcp.with_connection
-      (Tcp.Where_to_connect.of_host_and_port (Host_and_port.create ~host:"localhost" ~port))
+      (Tcp.Where_to_connect.of_host_and_port
+         (Host_and_port.create ~host:"localhost" ~port))
       (fun _ server_r server_w ->
          don't_wait_for (Reader.transfer r (Writer.pipe server_w));
          let held = Buffer.create 1000 in
@@ -476,6 +569,33 @@ let () =
            ; Alcotest_async.test_case "no host" `Quick no_host
            ; Alcotest_async.test_case "peer hangs up" `Quick peer_hangs_up
            ] )
+       ; ( "closing"
+         , List.concat_map
+             [ "a few bytes", 10; "much", 1_000_000 ]
+             ~f:(fun (what, size) ->
+               let case name f =
+                 Alcotest_async.test_case
+                   (sprintf "%s, %s" name what)
+                   ~timeout:(sec 10.)
+                   `Quick
+                   (everything_arrives ~size f)
+               in
+               [ case "direct" (send_and_close ~close_reader:false)
+               ; case "direct, both ends" (send_and_close ~close_reader:true)
+               ; case "async_ssl" (send_and_close ~engine:`Async_ssl ~close_reader:false)
+               ; case
+                   "async_ssl, both ends"
+                   (send_and_close ~engine:`Async_ssl ~close_reader:true)
+               ; case
+                   "direct, the reader first"
+                   (send_and_close_reader_first ~engine:`Direct)
+               ; case
+                   "async_ssl, the reader first"
+                   (send_and_close_reader_first ~engine:`Async_ssl)
+               ; case "with a Reader.t" send_and_close_reader_engine
+               ; case "the reader only" send_and_close_reader_only
+               ; case "Persistent" send_and_close_persistent
+               ]) )
        ; ( "chunks"
          , [ Alcotest_async.test_case "waits for need" `Quick waits_for_need
            ; Alcotest_async.test_case "eof with unconsumed" `Quick eof_with_unconsumed

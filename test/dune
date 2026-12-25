@@ -3,4 +3,12 @@
  (deps ca.pem localhost.pem localhost.key wrong.pem wrong.key)
  (preprocess
   (pps ppx_jane))
- (libraries core async alcotest alcotest-async async-uri))
+ (libraries
+  core
+  async
+  alcotest
+  alcotest-async
+  async-uri
+  uri
+  uri-sexp
+  async_kernel.persistent_connection_kernel))

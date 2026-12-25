@@ -43,6 +43,37 @@ let end_on_socket_error ~socket ~app =
     don't_wait_for (Writer.close app))
 ;;
 
+(* How long a connection that is closed has to send what was written before. A
+   peer that does not read must not keep it for ever. *)
+let send_timeout = Time_ns.Span.of_int_sec 5
+
+let close_when_sent ~sent socket =
+  Clock_ns.with_timeout send_timeout sent
+  >>| function
+  | `Result () -> don't_wait_for (Writer.close socket)
+  | `Timeout -> don't_wait_for (Writer.close ~force_close:Deferred.unit socket)
+;;
+
+(* The application closes the ends it holds, [app] and the reader that
+   [reader_closed] is about, but there is one socket behind them, and it must
+   outlive what TLS still has to send: closing the reader closes [app] too, and
+   the socket goes last. [sent] says when there is nothing left. The result is
+   when the socket is free to go; a peer that has not read by then gets the
+   rest dropped, as [Writer.close] would wait for it once more. *)
+let close_after_sending ~app ~reader_closed ~sent r w =
+  don't_wait_for (reader_closed >>= fun () -> Writer.close app);
+  let finished = Writer.close_started app >>= fun () -> close_when_sent ~sent w in
+  don't_wait_for
+    (Deferred.all_unit [ reader_closed; finished ] >>= fun () -> Reader.close r);
+  finished
+;;
+
+(* TLS closes the pipe to the socket when it has written all that came from the
+   application. *)
+let all_sent ssl_to_net =
+  Pipe.closed ssl_to_net >>= fun () -> Pipe.downstream_flushed ssl_to_net >>| ignore
+;;
+
 let ssl_connect
       ~wrap
       ~close_finished
@@ -55,7 +86,8 @@ let ssl_connect
       w
   =
   let net_to_ssl = Reader.pipe r in
-  let ssl_to_net = Pipe.create_writer (fun r -> Pipe.transfer_id r (Writer.pipe w)) in
+  let ssl_to_net = Writer.pipe w in
+  let sent = all_sent ssl_to_net in
   let app_to_ssl, client_w = Pipe.create () in
   let client_r, ssl_to_app = Pipe.create () in
   let hostname = Uri.host url in
@@ -92,15 +124,15 @@ let ssl_connect
        wrap client_r
        >>= fun client_r ->
        Writer.of_pipe (Info.createf "ssl_w") client_w
-       >>= fun (client_w, `Closed_and_flushed_downstream flushed) ->
+       >>= fun (client_w, `Closed_and_flushed_downstream _) ->
        end_on_socket_error ~socket:w ~app:client_w;
-       don't_wait_for (close_finished client_r >>= fun () -> Reader.close r);
-       don't_wait_for (Writer.close_finished client_w >>= fun () -> Writer.close w);
-       (Deferred.all_unit [ close_finished client_r; Writer.close_finished client_w ]
+       let reader_closed = close_finished client_r in
+       let finished = close_after_sending ~app:client_w ~reader_closed ~sent r w in
+       (Deferred.all_unit [ reader_closed; finished ]
         >>> fun () ->
         Lo.debug (fun m -> m "Closing SSL connection");
         Ssl.Connection.close conn);
-       return (conn, flushed, client_r, client_w))
+       return (conn, finished, client_r, client_w))
 ;;
 
 let ssl_connect_reader =
@@ -137,13 +169,13 @@ let pump_writes ssl app_to_ssl =
 let direct_established ssl r w =
   let app_to_ssl, client_w = Pipe.create () in
   Writer.of_pipe (Info.createf "ssl_w") client_w
-  >>= fun (client_w, `Closed_and_flushed_downstream flushed) ->
+  >>= fun (client_w, `Closed_and_flushed_downstream _) ->
   let client_r = Chunk_reader.of_ssl ssl in
   end_on_socket_error ~socket:w ~app:client_w;
-  don't_wait_for (pump_writes ssl app_to_ssl);
-  don't_wait_for (Chunk_reader.close_finished client_r >>= fun () -> Reader.close r);
-  don't_wait_for (Writer.close_finished client_w >>= fun () -> Writer.close w);
-  return (Some (Ssl_fd.info ssl), flushed, client_r, client_w)
+  let sent = pump_writes ssl app_to_ssl in
+  let reader_closed = Chunk_reader.close_finished client_r in
+  let finished = close_after_sending ~app:client_w ~reader_closed ~sent r w in
+  return (Some (Ssl_fd.info ssl), finished, client_r, client_w)
 ;;
 
 let ssl_connect_direct
@@ -181,12 +213,7 @@ module T = struct
     }
 
   let create ?ssl s r w = { s; ssl; r; w }
-
-  let close { ssl; r; w; _ } =
-    Option.iter ~f:Ssl.Connection.close ssl;
-    Writer.close w >>= fun () -> Reader.close r
-  ;;
-
+  let close { r; w; _ } = Writer.close w >>= fun () -> Reader.close r
   let close_finished { r; _ } = Reader.close_finished r
   let is_closed { r; _ } = Reader.is_closed r
 end
@@ -252,7 +279,7 @@ let connect_gen
   match is_tls_url url with
   | false -> return (create s (of_reader r) w)
   | true ->
-    tls timeout url r w >>= fun (tls, _flushed, r, w) -> return (create ~tls s r w)
+    tls timeout url r w >>= fun (tls, _finished, r, w) -> return (create ~tls s r w)
 ;;
 
 let with_connection_gen
@@ -290,7 +317,7 @@ let with_connection_gen
             | false -> f (create s (of_reader r) w)
             | true ->
               tls timeout url r w
-              >>= fun (tls, _flushed, r, w) ->
+              >>= fun (tls, _finished, r, w) ->
               Monitor.protect
                 (fun () -> f (create ~tls s r w))
                 ~finally:(fun () ->
@@ -389,7 +416,7 @@ module Chunked = struct
     | `Direct -> ssl_connect_direct ?ca_file ?ktls ?timeout url r w
     | `Async_ssl ->
       ssl_connect_chunks ?ca_file ?timeout url r w
-      >>| fun (_conn, flushed, r, w) -> None, flushed, r, w
+      >>| fun (_conn, finished, r, w) -> None, finished, r, w
   ;;
 
   let connect
