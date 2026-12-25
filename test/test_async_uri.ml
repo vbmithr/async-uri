@@ -322,6 +322,84 @@ let peer_hangs_up () =
       Reader.close conn.r)
 ;;
 
+(* A TLS server that says goodbye (close_notify), which async_ssl's never does:
+   [openssl s_server] answers an HTTP request with a page, and does so. *)
+let with_openssl_server f =
+  let args =
+    [ "s_server"; "-www"; "-accept"; "0"; "-cert"; "localhost.pem"; "-key"; "localhost.key" ]
+  in
+  Process.create_exn ~prog:"openssl" ~args ()
+  >>= fun server ->
+  let rec port () =
+    Reader.read_line (Process.stdout server)
+    >>= function
+    | `Eof -> Alcotest.fail "openssl s_server did not start"
+    | `Ok line ->
+      (match String.chop_prefix line ~prefix:"ACCEPT" with
+       | None -> port ()
+       | Some address ->
+         return (Int.of_string (List.last_exn (String.split address ~on:':'))))
+  in
+  Monitor.protect
+    (fun () -> port () >>= f)
+    ~finally:(fun () ->
+      Process.send_signal server Signal.kill;
+      Process.wait server >>| ignore)
+;;
+
+(* Between the two, someone who, from [hold] on, keeps what the server sends for
+   half a second, passes it on in one piece, [altered], and leaves the connection
+   open. *)
+let with_holding_proxy ?(altered = Fn.id) ~hold ~port f =
+  let handler _addr r w =
+    Tcp.with_connection
+      (Tcp.Where_to_connect.of_host_and_port (Host_and_port.create ~host:"localhost" ~port))
+      (fun _ server_r server_w ->
+         don't_wait_for (Reader.transfer r (Writer.pipe server_w));
+         let held = Buffer.create 1000 in
+         let take data =
+           if Ivar.is_full hold then Buffer.add_string held data else Writer.write w data
+         in
+         don't_wait_for (Pipe.iter_without_pushback (Reader.pipe server_r) ~f:take);
+         Ivar.read hold
+         >>= fun () ->
+         Clock_ns.after (Time_ns.Span.of_ms 500.)
+         >>= fun () ->
+         Writer.write w (altered (Buffer.contents held));
+         Deferred.never ())
+  in
+  Tcp.Server.create
+    ~on_handler_error:`Ignore
+    Tcp.Where_to_listen.of_port_chosen_by_os
+    handler
+  >>= fun proxy -> f (Tcp.Server.listening_on proxy)
+;;
+
+(* The end of the stream arrives with the last of the data, and the peer leaves
+   the socket open: nothing else will come to wake the reader up. *)
+let end_with_the_data ?altered () =
+  with_openssl_server (fun port ->
+    let hold = Ivar.create () in
+    with_holding_proxy ?altered ~hold ~port (fun port ->
+      let url = Uri.make ~scheme:"https" ~host:"localhost" ~port () in
+      Async_uri.Chunked.connect ~ca_file:"ca.pem" url
+      >>= fun { r; w; _ } ->
+      Ivar.fill_exn hold ();
+      Writer.write w "GET / HTTP/1.0\r\n\r\n";
+      Clock_ns.with_timeout (Time_ns.Span.of_int_sec 3) (chunk_read_all r)
+      >>| function
+      | `Result n -> Alcotest.(check bool) "the page, then the end" true (n > 0)
+      | `Timeout -> Alcotest.fail "the reader was not told of the end"))
+;;
+
+(* The last record is the close_notify: with its last byte changed, it is an
+   error. *)
+let last_byte_changed data =
+  let last = String.length data - 1 in
+  String.mapi data ~f:(fun i c ->
+    if i = last then Char.of_int_exn (Char.to_int c lxor 1) else c)
+;;
+
 (* The same refusals from the direct engine, which does its own verification:
    the check that matters most. *)
 let chunked_connect ?ca_file url =
@@ -406,6 +484,16 @@ let () =
            ; Alcotest_async.test_case "close" `Quick close_ends_a_pending_read
            ; Alcotest_async.test_case "tls round trip" `Quick tls_chunks_round_trip
            ; Alcotest_async.test_case "server closes" `Quick server_closes
+           ; Alcotest_async.test_case
+               "the end with the last data"
+               ~timeout:(sec 10.)
+               `Quick
+               (fun () -> end_with_the_data ())
+           ; Alcotest_async.test_case
+               "an error with the last data"
+               ~timeout:(sec 10.)
+               `Quick
+               (fun () -> end_with_the_data ~altered:last_byte_changed ())
            ] )
        ; ( "direct engine"
          , [ Alcotest_async.test_case "right name" `Quick direct_right_name

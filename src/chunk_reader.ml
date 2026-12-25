@@ -5,15 +5,21 @@ type feed =
   | Strings of string Pipe.Reader.t
   | Tls of Ssl_fd.t
 
+(* What the next read over TLS begins with. OpenSSL is not asked again once it has
+   reported the end of the stream, or an error, which is an end too. *)
+type next =
+  | Read
+  | Wait_readable
+  | Wait_writable
+  | End
+
 type source =
   { feed : feed
   ; mutable buf : Bigstring.t
   ; mutable pos : int (* first unconsumed byte *)
   ; mutable len : int (* unconsumed bytes *)
   ; mutable total : int (* bytes ever received from the pipe *)
-  ; mutable drained : bool
-      (* TLS: the last read emptied OpenSSL, so the next one waits for the socket
-         first instead of finding it empty with a read() that fails *)
+  ; mutable next : next
   ; closed : unit Ivar.t
   }
 
@@ -25,7 +31,14 @@ let of_reader r = Fd r
 
 let of_feed ?(size = 65536) feed =
   Pipe
-    { feed; buf = Bigstring.create size; pos = 0; len = 0; total = 0; drained = false; closed = Ivar.create () }
+    { feed
+    ; buf = Bigstring.create size
+    ; pos = 0
+    ; len = 0
+    ; total = 0
+    ; next = Read
+    ; closed = Ivar.create ()
+    }
 ;;
 
 let of_string_pipe ?size pipe = of_feed ?size (Strings pipe)
@@ -82,40 +95,50 @@ let received s n =
   s.total <- s.total + n
 ;;
 
+let after_no_data code =
+  if code = Ssl_fd.eof
+  then End
+  else if code = Ssl_fd.want_write
+  then Wait_writable
+  else Wait_readable
+;;
+
 (* Whatever OpenSSL has already buffered, decrypted or not: the socket will not
-   signal it again, so it is read now, not at the next readiness. *)
+   signal it again, so it is read now, not at the next readiness. That may meet
+   the end of the stream, while the peer keeps the socket open and silent. The
+   result is for the next read: with OpenSSL empty, it waits for the socket
+   instead of finding it empty with a read() that fails. *)
 let rec drain_pending s ssl =
-  if Ssl_fd.pending ssl
-  then (
+  if not (Ssl_fd.pending ssl)
+  then Wait_readable
+  else (
     if free s < record_size then make_room s ~extra:record_size;
     match Ssl_fd.read ssl s.buf ~pos:(s.pos + s.len) ~len:(free s) with
     | n when n > 0 ->
       received s n;
       drain_pending s ssl
-    | _ -> ())
+    | code -> after_no_data code)
 ;;
 
 (* Read into the free space of the buffer; wait for the socket only when
    OpenSSL has nothing to give. *)
 let rec refill_tls s ssl =
-  match s.drained with
-  | true ->
-    s.drained <- false;
-    Ssl_fd.wait_readable ssl >>= continue_tls s ssl
-  | false -> read_tls s ssl
+  match s.next with
+  | Read -> read_tls s ssl
+  | Wait_readable -> Ssl_fd.wait_readable ssl >>= continue_tls s ssl
+  | Wait_writable -> Ssl_fd.wait_writable ssl >>= continue_tls s ssl
+  | End -> return `Eof
 
 and read_tls s ssl =
   if free s < record_size then make_room s ~extra:record_size;
   match Ssl_fd.read ssl s.buf ~pos:(s.pos + s.len) ~len:(free s) with
   | n when n > 0 ->
     received s n;
-    drain_pending s ssl;
-    s.drained <- true;
+    s.next <- drain_pending s ssl;
     return `More
-  | 0 -> return `Eof
-  | code when code = Ssl_fd.want_read ->
-    Ssl_fd.wait_readable ssl >>= continue_tls s ssl
-  | _ -> Ssl_fd.wait_writable ssl >>= continue_tls s ssl
+  | code ->
+    s.next <- after_no_data code;
+    refill_tls s ssl
 
 and continue_tls s ssl = function
   | `Ready -> read_tls s ssl
