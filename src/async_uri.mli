@@ -38,7 +38,8 @@ val connect
   -> Uri.t
   -> t Deferred.t
 
-(** As {!connect}. *)
+(** As {!connect}. When the function returns, what it wrote is sent, for five
+    seconds at most, and the connection closed. *)
 val with_connection
   :  ?version:Async_ssl.Version.t
   -> ?options:Async_ssl.Opt.t list

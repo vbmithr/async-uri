@@ -317,15 +317,15 @@ let with_connection_gen
             | false -> f (create s (of_reader r) w)
             | true ->
               tls timeout url r w
-              >>= fun (tls, _finished, r, w) ->
+              >>= fun (tls, finished, r, w) ->
               Monitor.protect
                 (fun () -> f (create ~tls s r w))
                 ~finally:(fun () ->
-                  (* Do not wait for close to be finished, writer inner
-                     monitor could be stuck etc. *)
-                  don't_wait_for (close_reader r);
+                  (* [Tcp.with_connection] closes the socket next. Do not wait
+                     for close to be finished, writer inner monitor could be
+                     stuck etc.: [finished] has a time limit. *)
                   don't_wait_for (Writer.close w);
-                  Deferred.unit)))
+                  finished >>| fun () -> don't_wait_for (close_reader r))))
     ~finally:(fun () ->
       release ();
       Deferred.unit)
@@ -502,9 +502,9 @@ let listen_ssl
     ?socket
     ~on_handler_error
     listen_on
-    (fun s r w ->
-       let ssl_to_net = Writer.pipe w in
-       let net_to_ssl = Reader.pipe r in
+    (fun s socket_r socket_w ->
+       let ssl_to_net = Writer.pipe socket_w in
+       let net_to_ssl = Reader.pipe socket_r in
        let app_to_ssl, client_write = Pipe.create () in
        let client_read, ssl_to_app = Pipe.create () in
        Reader.of_pipe (Info.of_string "read_pipe") client_read
@@ -529,7 +529,12 @@ let listen_ssl
               ~ssl_to_app
               ()
             |> Deferred.Or_error.ok_exn
-            >>= fun c -> f s c r w)
+            >>= fun c ->
+            Monitor.protect
+              (fun () -> f s c r w)
+              ~finally:(fun () ->
+                don't_wait_for (Writer.close w);
+                close_when_sent ~sent:(all_sent ssl_to_net) socket_w))
          ~finally:(fun () ->
            Pipe.close ssl_to_net;
            Pipe.close_read net_to_ssl;
