@@ -3,7 +3,8 @@ Unreleased
 
 - Closing a TLS connection sends what was written before, for five seconds at
   most. The socket was closed as soon as TLS had been given the bytes, which
-  lost the last of them, or all.
+  lost the last of them, or all. `with_connection` did the same when its
+  function returned, and `listen_ssl` when a handler did.
 
 - `Async_uri.Chunked` sees the end of a TLS stream that arrives together with
   the last of the data. When the peer then left its socket open, the reader

@@ -6,13 +6,17 @@
 open Core
 open Async
 
-let with_server ?(handler = fun _addr _conn _r _w -> Deferred.unit) ~cert f =
+let listen ~handler ~cert =
   Async_uri.listen_ssl
     ~crt_file:(cert ^ ".pem")
     ~key_file:(cert ^ ".key")
     ~on_handler_error:`Ignore
     Tcp.Where_to_listen.of_port_chosen_by_os
     handler
+;;
+
+let with_server ?(handler = fun _addr _conn _r _w -> Deferred.unit) ~cert f =
+  listen ~handler ~cert
   >>= fun server ->
   let port = Tcp.Server.listening_on server in
   Monitor.protect
@@ -406,6 +410,82 @@ let send_and_close_persistent url data =
   Async_uri.Persistent.close persistent
 ;;
 
+let send_close_reader_and_return ?engine url data =
+  Async_uri.Chunked.with_connection ?engine ~ca_file:"ca.pem" url (fun { r; w; _ } ->
+    Writer.write w data;
+    Chunks.close r)
+;;
+
+let send_and_return ?engine url data =
+  Async_uri.Chunked.with_connection ?engine ~ca_file:"ca.pem" url (fun { w; _ } ->
+    Writer.write w data;
+    Deferred.unit)
+;;
+
+let send_and_return_reader_engine url data =
+  Async_uri.with_connection ~ca_file:"ca.pem" url (fun { w; _ } ->
+    Writer.write w data;
+    Deferred.unit)
+;;
+
+(* The other way round: what a server's handler writes before it returns. *)
+let handler_answers () =
+  let size = 1_000_000 in
+  let handler _addr _conn _r w =
+    Writer.write w (String.make size 'x');
+    Deferred.unit
+  in
+  with_server ~handler ~cert:"localhost" (fun url ->
+    Deferred.List.iter ~how:`Sequential (List.range 0 connections) ~f:(fun _ ->
+      Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { r; _ } ->
+        chunk_read_all r >>| Alcotest.(check int) "bytes received" size)))
+;;
+
+(* A peer that reads nothing holds the caller five seconds, not for ever. *)
+let peer_reads_nothing engine () =
+  let handler _addr _conn _r _w = Deferred.never () in
+  with_server ~handler ~cert:"localhost" (fun url ->
+    let started = Time_ns.now () in
+    Async_uri.Chunked.with_connection ~engine ~ca_file:"ca.pem" url (fun { w; _ } ->
+      Writer.write w (String.make 30_000_000 'x');
+      Deferred.unit)
+    >>| fun () ->
+    let took = Time_ns.Span.to_sec (Time_ns.diff (Time_ns.now ()) started) in
+    if Float.( > ) took 7. then Alcotest.failf "with_connection took %.1f s" took)
+;;
+
+(* Nor does it hold a server's handler that has returned. *)
+let client_reads_nothing () =
+  let answered = Ivar.create () in
+  let handler _addr _conn _r w =
+    Writer.write w (String.make 30_000_000 'x');
+    Ivar.fill_if_empty answered (Time_ns.now ());
+    Deferred.unit
+  in
+  listen ~handler ~cert:"localhost"
+  >>= fun server ->
+  let port = Tcp.Server.listening_on server in
+  let url = Uri.make ~scheme:"https" ~host:"localhost" ~port () in
+  Async_uri.Chunked.connect ~ca_file:"ca.pem" url
+  >>= fun { r; w; _ } ->
+  Ivar.read answered
+  >>= fun answered ->
+  let rec until_gone () =
+    if Tcp.Server.num_connections server = 0
+    then return (Time_ns.Span.to_sec (Time_ns.diff (Time_ns.now ()) answered))
+    else after (Time_float.Span.of_ms 50.) >>= until_gone
+  in
+  until_gone ()
+  >>= fun took ->
+  Writer.close w
+  >>= fun () ->
+  Chunks.close r
+  >>= fun () ->
+  Tcp.Server.close server
+  >>| fun () ->
+  if Float.( > ) took 7. then Alcotest.failf "the handler was held %.1f s" took
+;;
+
 (* A TLS server that says goodbye (close_notify), which async_ssl's never does:
    [openssl s_server] answers an HTTP request with a page, and does so. *)
 let with_openssl_server f =
@@ -595,7 +675,37 @@ let () =
                ; case "with a Reader.t" send_and_close_reader_engine
                ; case "the reader only" send_and_close_reader_only
                ; case "Persistent" send_and_close_persistent
-               ]) )
+               ; case
+                   "with_connection closing the reader, direct"
+                   send_close_reader_and_return
+               ; case
+                   "with_connection closing the reader, async_ssl"
+                   (send_close_reader_and_return ~engine:`Async_ssl)
+               ; case "with_connection, direct" send_and_return
+               ; case "with_connection, async_ssl" (send_and_return ~engine:`Async_ssl)
+               ; case "with_connection, with a Reader.t" send_and_return_reader_engine
+               ])
+           @ [ Alcotest_async.test_case
+                 "a handler's answer"
+                 ~timeout:(sec 10.)
+                 `Quick
+                 handler_answers
+             ; Alcotest_async.test_case
+                 "a peer that reads nothing"
+                 ~timeout:(sec 20.)
+                 `Quick
+                 (peer_reads_nothing `Direct)
+             ; Alcotest_async.test_case
+                 "a peer that reads nothing, async_ssl"
+                 ~timeout:(sec 20.)
+                 `Quick
+                 (peer_reads_nothing `Async_ssl)
+             ; Alcotest_async.test_case
+                 "a client that reads nothing"
+                 ~timeout:(sec 40.)
+                 `Quick
+                 client_reads_nothing
+             ] )
        ; ( "chunks"
          , [ Alcotest_async.test_case "waits for need" `Quick waits_for_need
            ; Alcotest_async.test_case "eof with unconsumed" `Quick eof_with_unconsumed
