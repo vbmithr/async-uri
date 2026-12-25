@@ -16,7 +16,14 @@ val is_tls_url : Uri.t -> bool
 (** For a TLS URL, the server's certificate must chain to a trusted root
     ([ca_file] when given, the system store otherwise) and be valid for the
     URL's host. A URL with no host is refused. A certificate's IP addresses are
-    not matched, so a TLS URL whose host is an IP fails. *)
+    not matched, so a TLS URL whose host is an IP fails.
+
+    There is one socket behind [r] and [w]. Over TLS, closing either closes it,
+    after sending what was written to [w], for five seconds at most;
+    [Writer.close w] is determined before that, once TLS has the data. As with
+    any TCP socket, what the peer sends after that resets the connection, and it
+    may then lose the last data: TLS 1.3 servers send something right after the
+    handshake, so read before closing. *)
 val connect
   :  ?version:Async_ssl.Version.t
   -> ?options:Async_ssl.Opt.t list
