@@ -441,17 +441,47 @@ let handler_answers () =
         chunk_read_all r >>| Alcotest.(check int) "bytes received" size)))
 ;;
 
+let seconds_since start = Time_ns.Span.to_sec (Time_ns.diff (Time_ns.now ()) start)
+
 (* A peer that reads nothing holds the caller five seconds, not for ever. *)
 let peer_reads_nothing engine () =
   let handler _addr _conn _r _w = Deferred.never () in
   with_server ~handler ~cert:"localhost" (fun url ->
-    let started = Time_ns.now () in
+    let start = Time_ns.now () in
     Async_uri.Chunked.with_connection ~engine ~ca_file:"ca.pem" url (fun { w; _ } ->
       Writer.write w (String.make 30_000_000 'x');
       Deferred.unit)
     >>| fun () ->
-    let took = Time_ns.Span.to_sec (Time_ns.diff (Time_ns.now ()) started) in
+    let took = seconds_since start in
     if Float.( > ) took 7. then Alcotest.failf "with_connection took %.1f s" took)
+;;
+
+(* A handler, until [client] is done with the connection, and for how long it then
+   still holds it. *)
+let held_after ~handler client =
+  listen ~handler ~cert:"localhost"
+  >>= fun server ->
+  let port = Tcp.Server.listening_on server in
+  let url = Uri.make ~scheme:"https" ~host:"localhost" ~port () in
+  Async_uri.Chunked.connect ~ca_file:"ca.pem" url
+  >>= fun conn ->
+  client conn
+  >>= fun () ->
+  let start = Time_ns.now () in
+  let rec until_gone () =
+    if Tcp.Server.num_connections server = 0
+    then return (seconds_since start)
+    else after (Time_float.Span.of_ms 50.) >>= until_gone
+  in
+  until_gone ()
+  >>= fun held ->
+  Writer.close conn.w
+  >>= fun () ->
+  Chunks.close conn.r >>= fun () -> Tcp.Server.close server >>| fun () -> held
+;;
+
+let check_held held ~at_most =
+  if Float.( > ) held at_most then Alcotest.failf "the handler was held %.1f s" held
 ;;
 
 (* Nor does it hold a server's handler that has returned. *)
@@ -459,31 +489,43 @@ let client_reads_nothing () =
   let answered = Ivar.create () in
   let handler _addr _conn _r w =
     Writer.write w (String.make 30_000_000 'x');
-    Ivar.fill_if_empty answered (Time_ns.now ());
+    Ivar.fill_if_empty answered ();
     Deferred.unit
   in
-  listen ~handler ~cert:"localhost"
-  >>= fun server ->
-  let port = Tcp.Server.listening_on server in
-  let url = Uri.make ~scheme:"https" ~host:"localhost" ~port () in
-  Async_uri.Chunked.connect ~ca_file:"ca.pem" url
-  >>= fun { r; w; _ } ->
-  Ivar.read answered
-  >>= fun answered ->
-  let rec until_gone () =
-    if Tcp.Server.num_connections server = 0
-    then return (Time_ns.Span.to_sec (Time_ns.diff (Time_ns.now ()) answered))
-    else after (Time_float.Span.of_ms 50.) >>= until_gone
+  held_after ~handler (fun _ -> Ivar.read answered) >>| check_held ~at_most:7.
+;;
+
+(* Whoever has hung up will not read the rest: that ends the connection at once. *)
+let client_hangs_up () =
+  let answering = Ivar.create () in
+  let handler _addr _conn r w =
+    Writer.write w (String.make 30_000_000 'x');
+    Ivar.fill_if_empty answering ();
+    Reader.read_char r >>| ignore
   in
-  until_gone ()
-  >>= fun took ->
-  Writer.close w
-  >>= fun () ->
-  Chunks.close r
-  >>= fun () ->
-  Tcp.Server.close server
-  >>| fun () ->
-  if Float.( > ) took 7. then Alcotest.failf "the handler was held %.1f s" took
+  held_after ~handler (fun conn ->
+    Ivar.read answering
+    >>= fun () ->
+    after (Time_float.Span.of_ms 100.) >>= fun () -> Unix.close (Socket.fd conn.s))
+  >>| check_held ~at_most:2.
+;;
+
+(* As over plain TCP, that is an end of stream or a failed write, whichever comes
+   first. *)
+let server_hangs_up () =
+  let handler _addr _conn r _w =
+    Reader.read_char r
+    >>= fun (_ : char Reader.Read_result.t) -> after (Time_float.Span.of_ms 200.)
+  in
+  with_server ~handler ~cert:"localhost" (fun url ->
+    let start = Time_ns.now () in
+    Monitor.try_with (fun () ->
+      Async_uri.with_connection ~ca_file:"ca.pem" url (fun { r; w; _ } ->
+        Writer.write w (String.make 30_000_000 'x');
+        Reader.contents r))
+    >>| fun (_ : (string, exn) Result.t) ->
+    let took = seconds_since start in
+    if Float.( > ) took 2. then Alcotest.failf "with_connection took %.1f s" took)
 ;;
 
 (* A TLS server that says goodbye (close_notify), which async_ssl's never does:
@@ -705,6 +747,16 @@ let () =
                  ~timeout:(sec 40.)
                  `Quick
                  client_reads_nothing
+             ; Alcotest_async.test_case
+                 "a client that hangs up"
+                 ~timeout:(sec 40.)
+                 `Quick
+                 client_hangs_up
+             ; Alcotest_async.test_case
+                 "a server that hangs up"
+                 ~timeout:(sec 40.)
+                 `Quick
+                 server_hangs_up
              ] )
        ; ( "chunks"
          , [ Alcotest_async.test_case "waits for need" `Quick waits_for_need
