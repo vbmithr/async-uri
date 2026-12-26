@@ -37,7 +37,8 @@ TLS, TLS will be used.")
   conf-libssl
   (async_ssl (>= v0.17))
   (alcotest :with-test)
-  (alcotest-async :with-test))
+  (alcotest-async :with-test)
+  (conf-openssl :with-test))
  (tags
   (async uri tls ssl)))
 

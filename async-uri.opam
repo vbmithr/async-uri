@@ -27,6 +27,7 @@ depends: [
   "async_ssl" {>= "v0.17"}
   "alcotest" {with-test}
   "alcotest-async" {with-test}
+  "conf-openssl" {with-test}
   "odoc" {with-doc}
 ]
 build: [
