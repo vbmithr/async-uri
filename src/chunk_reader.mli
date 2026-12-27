@@ -1,11 +1,11 @@
 (** A source of byte chunks with the chunk-at-a-time interface of
-    {!Async.Reader.read_one_chunk_at_a_time}, over either a socket's [Reader.t]
-    or the string [Pipe] a TLS engine decrypts into.
+    {!Async.Reader.read_one_chunk_at_a_time}, over a socket's [Reader.t],
+    a TLS connection or a [Pipe] of strings.
 
-    The point of the second case is to skip [Reader.of_pipe], which relays every
+    The point of the last two is to skip [Reader.of_pipe], which relays every
     chunk through a Unix pipe: one more scheduler cycle and two more syscalls
-    per network packet. Here the strings are copied once, into a reused buffer,
-    and handed to the consumer directly. *)
+    per network packet. Here the bytes go into a reused buffer, handed to the
+    consumer directly. *)
 
 open! Core
 open Async

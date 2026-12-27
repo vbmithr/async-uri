@@ -1,18 +1,26 @@
 Unreleased
 ----------
 
+- No more `async_ssl`. What was built on it is gone: `connect`,
+  `with_connection`, `Persistent`, `listen_ssl` and the ``~engine:`Async_ssl``
+  of `Chunked`. `Async_uri.Chunked` does what the first two did, with a
+  `Chunk_reader.t` in place of the `Reader.t`.
+
 - Closing a TLS connection sends what was written before, for five seconds at
   most. The socket was closed as soon as TLS had been given the bytes, which
   lost the last of them, or all. `with_connection` did the same when its
-  function returned, and `listen_ssl` when a handler did.
+  function returned.
 
 - When the peer hangs up while data is still to be sent over TLS,
-  `with_connection` and the handlers of `listen_ssl` end at once. They were
-  held for 30 seconds, and then raised "writer fd unexpectedly closed".
+  `with_connection` ends at once. It was held for 30 seconds, and then raised
+  "writer fd unexpectedly closed".
 
 - `Async_uri.Chunked` sees the end of a TLS stream that arrives together with
   the last of the data. When the peer then left its socket open, the reader
   waited for that socket for ever.
+
+- `Chunked`: writing on after the peer has hung up closes the writer. It raised
+  "Broken pipe" to the monitor that connected.
 
 - A failed write on the TLS socket (the peer hung up: EPIPE, ECONNRESET)
   closes the TLS writer, logged at debug, instead of raising to the monitor

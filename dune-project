@@ -35,7 +35,6 @@ TLS, TLS will be used.")
   (async (>= v0.17))
   conf-pkg-config
   conf-libssl
-  (async_ssl (>= v0.17))
   (alcotest :with-test)
   (alcotest-async :with-test)
   (conf-openssl :with-test))

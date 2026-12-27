@@ -6,29 +6,83 @@
 open Core
 open Async
 
-let listen ~handler ~cert =
-  Async_uri.listen_ssl
-    ~crt_file:(cert ^ ".pem")
-    ~key_file:(cert ^ ".key")
+(* [f] runs with the URL of a TLS server, [openssl s_server], which serves one
+   connection: [from_client] gives what it receives, and ends with the
+   connection, and what is written to [to_client] is sent. *)
+type server =
+  { url : Uri.t
+  ; from_client : Reader.t
+  ; to_client : Writer.t
+  ; hang_up : unit -> unit
+  }
+
+let free_port () =
+  Tcp.Server.create
     ~on_handler_error:`Ignore
     Tcp.Where_to_listen.of_port_chosen_by_os
-    handler
-;;
-
-let with_server ?(handler = fun _addr _conn _r _w -> Deferred.unit) ~cert f =
-  listen ~handler ~cert
+    (fun _ _ _ -> Deferred.unit)
   >>= fun server ->
   let port = Tcp.Server.listening_on server in
+  Tcp.Server.close server >>| fun () -> port
+;;
+
+(* It says nothing once it listens: that takes a connection, its first of two. *)
+let rec wait_until_listening port ~tries =
+  Monitor.try_with (fun () ->
+    Tcp.with_connection
+      (Tcp.Where_to_connect.of_host_and_port (Host_and_port.create ~host:"localhost" ~port))
+      (fun _ _ _ -> Deferred.unit))
+  >>= function
+  | Ok () -> Deferred.unit
+  | Error _ when tries > 0 ->
+    after (Time_float.Span.of_ms 10.)
+    >>= fun () -> wait_until_listening port ~tries:(tries - 1)
+  | Error _ -> Alcotest.fail "openssl s_server did not start"
+;;
+
+let with_server ~cert f =
+  free_port ()
+  >>= fun port ->
+  let args =
+    [ "s_server"
+    ; "-quiet"
+      (* A client that closes without having read the session tickets resets the
+         connection, and the server may then lose what it had not read yet. *)
+    ; "-num_tickets"
+    ; "0"
+    ; "-naccept"
+    ; "2"
+    ; "-accept"
+    ; Int.to_string port
+    ; "-cert"
+    ; cert ^ ".pem"
+    ; "-key"
+    ; cert ^ ".key"
+    ]
+  in
+  Process.create_exn ~prog:"openssl" ~args ()
+  >>= fun server ->
+  let hang_up () = Process.send_signal server Signal.kill in
   Monitor.protect
-    (fun () -> f (Uri.make ~scheme:"https" ~host:"localhost" ~port ()))
-    ~finally:(fun () -> Tcp.Server.close server)
+    (fun () ->
+       wait_until_listening port ~tries:300
+       >>= fun () ->
+       f
+         { url = Uri.make ~scheme:"https" ~host:"localhost" ~port ()
+         ; from_client = Process.stdout server
+         ; to_client = Process.stdin server
+         ; hang_up
+         })
+    ~finally:(fun () ->
+      hang_up ();
+      Process.wait server >>| ignore)
 ;;
 
 let connect ?ca_file url =
-  Monitor.try_with ~extract_exn:true (fun () -> Async_uri.connect ?ca_file url)
+  Monitor.try_with ~extract_exn:true (fun () -> Async_uri.Chunked.connect ?ca_file url)
   >>= function
-  | Ok (conn : Async_uri.t) ->
-    Writer.close conn.w >>= fun () -> Reader.close conn.r >>| fun () -> Ok ()
+  | Ok (conn : Async_uri.Chunked.t) ->
+    Writer.close conn.w >>= fun () -> Async_uri.Chunk_reader.close conn.r >>| fun () -> Ok ()
   | Error exn -> return (Error (Exn.to_string exn))
 ;;
 
@@ -40,23 +94,27 @@ let check_refused name ~mentioning = function
 ;;
 
 let right_name () =
-  with_server ~cert:"localhost" (fun url ->
-    connect ~ca_file:"ca.pem" url
-    >>| function
-    | Ok () -> ()
-    | Error message -> Alcotest.failf "refused: %s" message)
+  with_server ~cert:"localhost" (fun { url; _ } ->
+    Async_uri.Chunked.connect ~ca_file:"ca.pem" url
+    >>= fun conn ->
+    (match conn.tls with
+     | None -> Alcotest.fail "no TLS info"
+     | Some info ->
+       if String.is_empty info.version || String.is_empty info.cipher
+       then Alcotest.fail "empty TLS version or cipher");
+    Writer.close conn.w >>= fun () -> Async_uri.Chunk_reader.close conn.r)
 ;;
 
 (* The case that matters: a certificate that chains to a trusted root, for
    another name. *)
 let wrong_name () =
-  with_server ~cert:"wrong" (fun url ->
+  with_server ~cert:"wrong" (fun { url; _ } ->
     connect ~ca_file:"ca.pem" url
     >>| check_refused "wrong.example for localhost" ~mentioning:"not valid for localhost")
 ;;
 
 let untrusted_root () =
-  with_server ~cert:"localhost" (fun url ->
+  with_server ~cert:"localhost" (fun { url; _ } ->
     connect url >>| check_refused "no test CA" ~mentioning:"certificate verify failed")
 ;;
 
@@ -71,7 +129,11 @@ let no_host () =
    connection must leave nothing behind on it. *)
 let live_words () =
   let collect () = Scheduler.yield () >>| fun () -> Gc.full_major () in
-  collect () >>= collect >>| fun () -> (Gc.stat ()).live_words
+  (* The other end of the last connections, in this process too, is still closing. *)
+  after (Time_float.Span.of_sec 1.)
+  >>= collect
+  >>= collect
+  >>| fun () -> (Gc.stat ()).live_words
 ;;
 
 let words_per_connection f =
@@ -118,12 +180,13 @@ let leaves_nothing_on_interrupt
 ;;
 
 let with_connection ?interrupt url =
-  Async_uri.with_connection ?interrupt url (fun _ -> Deferred.unit)
+  Async_uri.Chunked.with_connection ?interrupt url (fun _ -> Deferred.unit)
 ;;
 
 let connect_and_close ?interrupt url =
-  Async_uri.connect ?interrupt url
-  >>= fun (conn : Async_uri.t) -> Writer.close conn.w >>= fun () -> Reader.close conn.r
+  Async_uri.Chunked.connect ?interrupt url
+  >>= fun (conn : Async_uri.Chunked.t) ->
+  Writer.close conn.w >>= fun () -> Async_uri.Chunk_reader.close conn.r
 ;;
 
 let raises what f =
@@ -239,13 +302,10 @@ let close_ends_a_pending_read () =
   | _ -> Alcotest.fail "expected Eof"
 ;;
 
-(* Over TLS: an echo server, read back through [Chunked]. *)
-let echo _addr _conn r w =
-  Pipe.transfer_id (Reader.pipe r) (Writer.pipe w) >>= fun () -> Writer.close w
-;;
-
+(* Over TLS: an echo server. *)
 let tls_chunks_round_trip () =
-  with_server ~handler:echo ~cert:"localhost" (fun url ->
+  with_server ~cert:"localhost" (fun { url; from_client; to_client; _ } ->
+    don't_wait_for (Reader.transfer from_client (Writer.pipe to_client));
     Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { r; w; _ } ->
       let message = String.init 100_000 ~f:(fun i -> Char.of_int_exn (97 + (i mod 26))) in
       Writer.write w message;
@@ -262,11 +322,6 @@ let tls_chunks_round_trip () =
       | _ -> Alcotest.fail "connection ended early"))
 ;;
 
-let hello_and_close _addr _conn _r w =
-  Writer.write w "hello";
-  Writer.flushed w >>= fun () -> after (Time_float.Span.of_ms 100.) >>= fun () -> Writer.close w
-;;
-
 (* A server that sends and hangs up: the data first, then end of file. *)
 let chunk_read_all r =
   let n = ref 0 in
@@ -277,8 +332,10 @@ let chunk_read_all r =
 ;;
 
 let server_closes () =
-  with_server ~handler:hello_and_close ~cert:"localhost" (fun url ->
+  with_server ~cert:"localhost" (fun { url; to_client; hang_up; _ } ->
     Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { r; _ } ->
+      Writer.write to_client "hello";
+      don't_wait_for (after (Time_float.Span.of_ms 200.) >>| hang_up);
       chunk_read_all r
       >>| fun n -> Alcotest.(check int) "bytes before the server closed" 5 n))
 ;;
@@ -288,8 +345,6 @@ let server_closes () =
    says; it must not escape to the monitor that connected, where whoever
    connected inside a request handler gets it long after that handler
    returned. *)
-let hang_up _addr _conn r w = Writer.close w >>= fun () -> Reader.close r
-
 let write_while_open (w : Writer.t) =
   let block = String.make 16_384 'x' in
   Deferred.repeat_until_finished 0 (fun n ->
@@ -301,15 +356,16 @@ let write_while_open (w : Writer.t) =
 ;;
 
 let peer_hangs_up () =
-  with_server ~handler:hang_up ~cert:"localhost" (fun url ->
+  with_server ~cert:"localhost" (fun { url; hang_up; _ } ->
     let escaped = ref [] in
     Monitor.try_with
       ~rest:(`Call (fun exn -> escaped := exn :: !escaped))
-      (fun () -> Async_uri.connect ~ca_file:"ca.pem" url)
+      (fun () -> Async_uri.Chunked.connect ~ca_file:"ca.pem" url)
     >>= function
     | Error exn -> Alcotest.failf "connect: %s" (Exn.to_string exn)
-    | Ok (conn : Async_uri.t) ->
-      Reader.contents conn.r
+    | Ok (conn : Async_uri.Chunked.t) ->
+      hang_up ();
+      chunk_read_all conn.r
       >>= fun _ ->
       write_while_open conn.w
       >>= fun () ->
@@ -323,59 +379,43 @@ let peer_hangs_up () =
            (List.length !escaped)
            (Exn.to_string exn));
       Alcotest.(check bool) "the writer is closed" true (Writer.is_closed conn.w);
-      Reader.close conn.r)
+      Chunks.close conn.r)
 ;;
 
 (* What is written before a connection is closed reaches the peer, whichever end
    of it is closed, or both: the socket used to be closed as soon as TLS had been
-   given the bytes. A server that counts what it gets, until the end. *)
-let with_counting_server f =
-  let counts = Queue.create () in
-  let handler _addr _conn r _w =
-    Reader.contents r >>| fun s -> Queue.enqueue counts (String.length s)
-  in
-  with_server ~handler ~cert:"localhost" (fun url ->
-    f url
-    >>= fun connections ->
-    let rec wait tries =
-      if Queue.length counts = connections || tries = 0
-      then return (Queue.to_list counts)
-      else after (Time_float.Span.of_ms 10.) >>= fun () -> wait (tries - 1)
-    in
-    wait 150)
-;;
-
+   given the bytes. *)
 let connections = 20
 
 let everything_arrives ~size send_and_close () =
-  with_counting_server (fun url ->
-    let data = String.make size 'x' in
-    Deferred.List.iter ~how:`Sequential (List.range 0 connections) ~f:(fun _ ->
-      send_and_close url data)
-    >>| fun () -> connections)
+  let data = String.make size 'x' in
+  let bytes_received (_ : int) =
+    with_server ~cert:"localhost" (fun { url; from_client; _ } ->
+      let received = Reader.contents from_client in
+      send_and_close url data
+      >>= fun () ->
+      Clock_ns.with_timeout (Time_ns.Span.of_int_sec 5) received
+      >>| function
+      | `Result s -> String.length s
+      | `Timeout -> Alcotest.fail "the connection was not closed")
+  in
+  Deferred.List.init ~how:`Sequential connections ~f:bytes_received
   >>| fun counts ->
   let expected = List.init connections ~f:(fun _ -> size) in
   Alcotest.(check (list int)) "bytes on each connection" expected counts
 ;;
 
-let send_and_close ?engine ~close_reader url data =
-  Async_uri.Chunked.connect ?engine ~ca_file:"ca.pem" url
+let send_and_close ~close_reader url data =
+  Async_uri.Chunked.connect ~ca_file:"ca.pem" url
   >>= fun { r; w; _ } ->
   Writer.write w data;
   if close_reader then don't_wait_for (Chunks.close r);
   Writer.close w
 ;;
 
-let send_and_close_reader_engine url data =
-  Async_uri.connect ~ca_file:"ca.pem" url
-  >>= fun conn ->
-  Writer.write conn.w data;
-  Writer.close conn.w >>= fun () -> Reader.close conn.r
-;;
-
 (* The reader closed first, and the writer only after that. *)
-let send_and_close_reader_first ?engine url data =
-  Async_uri.Chunked.connect ?engine ~ca_file:"ca.pem" url
+let send_and_close_reader_first url data =
+  Async_uri.Chunked.connect ~ca_file:"ca.pem" url
   >>= fun { r; w; _ } ->
   Writer.write w data;
   Chunks.close r >>= fun () -> Writer.close w
@@ -383,72 +423,31 @@ let send_and_close_reader_first ?engine url data =
 
 (* The reader only: over TLS as over TCP, there is one socket for both. *)
 let send_and_close_reader_only url data =
-  Async_uri.connect ~ca_file:"ca.pem" url
-  >>= fun conn ->
-  Writer.write conn.w data;
-  Reader.close conn.r >>= fun () -> Writer.close_finished conn.w
+  Async_uri.Chunked.connect ~ca_file:"ca.pem" url
+  >>= fun { r; w; _ } ->
+  Writer.write w data;
+  Chunks.close r >>= fun () -> Writer.close_finished w
 ;;
 
-module Address = struct
-  type t = Uri_sexp.t [@@deriving sexp_of]
-
-  let equal = Uri.equal
-end
-
-let send_and_close_persistent url data =
-  let connect url = Async_uri.connect ~ca_file:"ca.pem" url >>| Or_error.return in
-  let address =
-    (module Address : Persistent_connection_kernel.Address with type t = Uri.t)
-  in
-  let persistent =
-    Async_uri.Persistent.create ~server_name:"test" ~connect ~address (fun () ->
-      Deferred.Or_error.return url)
-  in
-  Async_uri.Persistent.connected persistent
-  >>= fun conn ->
-  Writer.write conn.w data;
-  Async_uri.Persistent.close persistent
-;;
-
-let send_close_reader_and_return ?engine url data =
-  Async_uri.Chunked.with_connection ?engine ~ca_file:"ca.pem" url (fun { r; w; _ } ->
+let send_close_reader_and_return url data =
+  Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { r; w; _ } ->
     Writer.write w data;
     Chunks.close r)
 ;;
 
-let send_and_return ?engine url data =
-  Async_uri.Chunked.with_connection ?engine ~ca_file:"ca.pem" url (fun { w; _ } ->
+let send_and_return url data =
+  Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { w; _ } ->
     Writer.write w data;
     Deferred.unit)
-;;
-
-let send_and_return_reader_engine url data =
-  Async_uri.with_connection ~ca_file:"ca.pem" url (fun { w; _ } ->
-    Writer.write w data;
-    Deferred.unit)
-;;
-
-(* The other way round: what a server's handler writes before it returns. *)
-let handler_answers () =
-  let size = 1_000_000 in
-  let handler _addr _conn _r w =
-    Writer.write w (String.make size 'x');
-    Deferred.unit
-  in
-  with_server ~handler ~cert:"localhost" (fun url ->
-    Deferred.List.iter ~how:`Sequential (List.range 0 connections) ~f:(fun _ ->
-      Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { r; _ } ->
-        chunk_read_all r >>| Alcotest.(check int) "bytes received" size)))
 ;;
 
 let seconds_since start = Time_ns.Span.to_sec (Time_ns.diff (Time_ns.now ()) start)
 
 (* A peer that reads nothing holds the caller five seconds, not for ever. *)
-let peer_reads_nothing engine () =
-  let handler _addr _conn _r _w = Deferred.never () in
-  with_server ~handler ~cert:"localhost" (fun url ->
+let peer_reads_nothing () =
+  with_server ~cert:"localhost" (fun { url; _ } ->
     let start = Time_ns.now () in
-    Async_uri.Chunked.with_connection ~engine ~ca_file:"ca.pem" url (fun { w; _ } ->
+    Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { w; _ } ->
       Writer.write w (String.make 30_000_000 'x');
       Deferred.unit)
     >>| fun () ->
@@ -456,80 +455,28 @@ let peer_reads_nothing engine () =
     if Float.( > ) took 7. then Alcotest.failf "with_connection took %.1f s" took)
 ;;
 
-(* A handler, until [client] is done with the connection, and for how long it then
-   still holds it. *)
-let held_after ~handler client =
-  listen ~handler ~cert:"localhost"
-  >>= fun server ->
-  let port = Tcp.Server.listening_on server in
-  let url = Uri.make ~scheme:"https" ~host:"localhost" ~port () in
-  Async_uri.Chunked.connect ~ca_file:"ca.pem" url
-  >>= fun conn ->
-  client conn
-  >>= fun () ->
-  let start = Time_ns.now () in
-  let rec until_gone () =
-    if Tcp.Server.num_connections server = 0
-    then return (seconds_since start)
-    else after (Time_float.Span.of_ms 50.) >>= until_gone
-  in
-  until_gone ()
-  >>= fun held ->
-  Writer.close conn.w
-  >>= fun () ->
-  Chunks.close conn.r >>= fun () -> Tcp.Server.close server >>| fun () -> held
-;;
-
-let check_held held ~at_most =
-  if Float.( > ) held at_most then Alcotest.failf "the handler was held %.1f s" held
-;;
-
-(* Nor does it hold a server's handler that has returned. *)
-let client_reads_nothing () =
-  let answered = Ivar.create () in
-  let handler _addr _conn _r w =
-    Writer.write w (String.make 30_000_000 'x');
-    Ivar.fill_if_empty answered ();
-    Deferred.unit
-  in
-  held_after ~handler (fun _ -> Ivar.read answered) >>| check_held ~at_most:7.
-;;
-
-(* Whoever has hung up will not read the rest: that ends the connection at once. *)
-let client_hangs_up () =
-  let answering = Ivar.create () in
-  let handler _addr _conn r w =
-    Writer.write w (String.make 30_000_000 'x');
-    Ivar.fill_if_empty answering ();
-    Reader.read_char r >>| ignore
-  in
-  held_after ~handler (fun conn ->
-    Ivar.read answering
-    >>= fun () ->
-    after (Time_float.Span.of_ms 100.) >>= fun () -> Unix.close (Socket.fd conn.s))
-  >>| check_held ~at_most:2.
-;;
-
 (* As over plain TCP, that is an end of stream or a failed write, whichever comes
    first. *)
 let server_hangs_up () =
-  let handler _addr _conn r _w =
-    Reader.read_char r
-    >>= fun (_ : char Reader.Read_result.t) -> after (Time_float.Span.of_ms 200.)
-  in
-  with_server ~handler ~cert:"localhost" (fun url ->
+  with_server ~cert:"localhost" (fun { url; from_client; hang_up; _ } ->
+    let hang_up_after_reading =
+      Reader.read_char from_client
+      >>= fun (_ : char Reader.Read_result.t) ->
+      after (Time_float.Span.of_ms 200.) >>| hang_up
+    in
+    don't_wait_for hang_up_after_reading;
     let start = Time_ns.now () in
     Monitor.try_with (fun () ->
-      Async_uri.with_connection ~ca_file:"ca.pem" url (fun { r; w; _ } ->
+      Async_uri.Chunked.with_connection ~ca_file:"ca.pem" url (fun { r; w; _ } ->
         Writer.write w (String.make 30_000_000 'x');
-        Reader.contents r))
-    >>| fun (_ : (string, exn) Result.t) ->
+        chunk_read_all r))
+    >>| fun (_ : (int, exn) Result.t) ->
     let took = seconds_since start in
     if Float.( > ) took 2. then Alcotest.failf "with_connection took %.1f s" took)
 ;;
 
-(* A TLS server that says goodbye (close_notify), which async_ssl's never does:
-   [openssl s_server] answers an HTTP request with a page, and does so. *)
+(* A TLS server that says goodbye (close_notify): [openssl s_server]
+   answers an HTTP request with a page, and does so. *)
 let with_openssl_server f =
   let args =
     [ "s_server"
@@ -615,52 +562,18 @@ let last_byte_changed data =
     if i = last then Char.of_int_exn (Char.to_int c lxor 1) else c)
 ;;
 
-(* The same refusals from the direct engine, which does its own verification:
-   the check that matters most. *)
-let chunked_connect ?ca_file url =
-  Monitor.try_with ~extract_exn:true (fun () -> Async_uri.Chunked.connect ?ca_file url)
-  >>= function
-  | Ok (conn : Async_uri.Chunked.t) ->
-    Writer.close conn.w >>= fun () -> Chunks.close conn.r >>| fun () -> Ok ()
-  | Error exn -> return (Error (Exn.to_string exn))
-;;
-
-let direct_right_name () =
-  with_server ~cert:"localhost" (fun url ->
-    Async_uri.Chunked.connect ~ca_file:"ca.pem" url
-    >>= fun conn ->
-    (match conn.tls with
-     | None -> Alcotest.fail "no TLS info from the direct engine"
-     | Some info ->
-       if String.is_empty info.version || String.is_empty info.cipher
-       then Alcotest.fail "empty TLS version or cipher");
-    Writer.close conn.w >>= fun () -> Chunks.close conn.r)
-;;
-
-let direct_wrong_name () =
-  with_server ~cert:"wrong" (fun url ->
-    chunked_connect ~ca_file:"ca.pem" url
-    >>| check_refused "wrong.example for localhost" ~mentioning:"not valid for localhost")
-;;
-
-let direct_untrusted_root () =
-  with_server ~cert:"localhost" (fun url ->
-    chunked_connect url
-    >>| check_refused "no test CA" ~mentioning:"certificate verify failed")
-;;
-
 (* A certificate for [localhost] does not vouch for an address. *)
-let direct_ip_host () =
-  with_server ~cert:"localhost" (fun url ->
+let ip_host () =
+  with_server ~cert:"localhost" (fun { url; _ } ->
     let url = Uri.with_host url (Some "127.0.0.1") in
-    chunked_connect ~ca_file:"ca.pem" url
+    connect ~ca_file:"ca.pem" url
     >>| function
     | Ok () -> Alcotest.fail "a certificate for localhost was accepted for 127.0.0.1"
     | Error _ -> ())
 ;;
 
 (* Not a TLS server at all: the handshake must end, not hang. *)
-let direct_not_tls () =
+let not_tls () =
   Tcp.Server.create
     ~on_handler_error:`Ignore
     Tcp.Where_to_listen.of_port_chosen_by_os
@@ -671,7 +584,7 @@ let direct_not_tls () =
   let port = Tcp.Server.listening_on server in
   Monitor.protect
     (fun () ->
-       chunked_connect
+       connect
          ~ca_file:"ca.pem"
          (Uri.make ~scheme:"https" ~host:"localhost" ~port ())
        >>| function
@@ -689,6 +602,8 @@ let () =
            ; Alcotest_async.test_case "wrong name" `Quick wrong_name
            ; Alcotest_async.test_case "untrusted root" `Quick untrusted_root
            ; Alcotest_async.test_case "no host" `Quick no_host
+           ; Alcotest_async.test_case "IP host" `Quick ip_host
+           ; Alcotest_async.test_case "not TLS" `Quick not_tls
            ; Alcotest_async.test_case "peer hangs up" `Quick peer_hangs_up
            ] )
        ; ( "closing"
@@ -698,60 +613,22 @@ let () =
                let case name f =
                  Alcotest_async.test_case
                    (sprintf "%s, %s" name what)
-                   ~timeout:(sec 10.)
+                   ~timeout:(sec 30.)
                    `Quick
                    (everything_arrives ~size f)
                in
-               [ case "direct" (send_and_close ~close_reader:false)
-               ; case "direct, both ends" (send_and_close ~close_reader:true)
-               ; case "async_ssl" (send_and_close ~engine:`Async_ssl ~close_reader:false)
-               ; case
-                   "async_ssl, both ends"
-                   (send_and_close ~engine:`Async_ssl ~close_reader:true)
-               ; case
-                   "direct, the reader first"
-                   (send_and_close_reader_first ~engine:`Direct)
-               ; case
-                   "async_ssl, the reader first"
-                   (send_and_close_reader_first ~engine:`Async_ssl)
-               ; case "with a Reader.t" send_and_close_reader_engine
+               [ case "the writer" (send_and_close ~close_reader:false)
+               ; case "both ends" (send_and_close ~close_reader:true)
+               ; case "the reader first" send_and_close_reader_first
                ; case "the reader only" send_and_close_reader_only
-               ; case "Persistent" send_and_close_persistent
-               ; case
-                   "with_connection closing the reader, direct"
-                   send_close_reader_and_return
-               ; case
-                   "with_connection closing the reader, async_ssl"
-                   (send_close_reader_and_return ~engine:`Async_ssl)
-               ; case "with_connection, direct" send_and_return
-               ; case "with_connection, async_ssl" (send_and_return ~engine:`Async_ssl)
-               ; case "with_connection, with a Reader.t" send_and_return_reader_engine
+               ; case "with_connection closing the reader" send_close_reader_and_return
+               ; case "with_connection" send_and_return
                ])
            @ [ Alcotest_async.test_case
-                 "a handler's answer"
-                 ~timeout:(sec 10.)
-                 `Quick
-                 handler_answers
-             ; Alcotest_async.test_case
                  "a peer that reads nothing"
                  ~timeout:(sec 20.)
                  `Quick
-                 (peer_reads_nothing `Direct)
-             ; Alcotest_async.test_case
-                 "a peer that reads nothing, async_ssl"
-                 ~timeout:(sec 20.)
-                 `Quick
-                 (peer_reads_nothing `Async_ssl)
-             ; Alcotest_async.test_case
-                 "a client that reads nothing"
-                 ~timeout:(sec 40.)
-                 `Quick
-                 client_reads_nothing
-             ; Alcotest_async.test_case
-                 "a client that hangs up"
-                 ~timeout:(sec 40.)
-                 `Quick
-                 client_hangs_up
+                 peer_reads_nothing
              ; Alcotest_async.test_case
                  "a server that hangs up"
                  ~timeout:(sec 40.)
@@ -777,20 +654,15 @@ let () =
                `Quick
                (fun () -> end_with_the_data ~altered:last_byte_changed ())
            ] )
-       ; ( "direct engine"
-         , [ Alcotest_async.test_case "right name" `Quick direct_right_name
-           ; Alcotest_async.test_case "wrong name" `Quick direct_wrong_name
-           ; Alcotest_async.test_case "untrusted root" `Quick direct_untrusted_root
-           ; Alcotest_async.test_case "IP host" `Quick direct_ip_host
-           ; Alcotest_async.test_case "not TLS" `Quick direct_not_tls
-           ] )
        ; ( "interrupt"
          , [ Alcotest_async.test_case
                "connect leaves nothing"
+               ~timeout:(sec 20.)
                `Quick
                (leaves_nothing_on_interrupt connect_and_close)
            ; Alcotest_async.test_case
                "with_connection leaves nothing"
+               ~timeout:(sec 20.)
                `Quick
                (leaves_nothing_on_interrupt with_connection)
            ; Alcotest_async.test_case "refused" `Quick refused

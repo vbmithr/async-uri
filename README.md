@@ -4,8 +4,9 @@ Open [Async](https://github.com/janestreet/async) TCP connections from a
 `Uri.t`, with TLS when the URL's scheme calls for it.
 
 `https` and `wss` URLs get TLS, with the server's certificate and hostname
-verified. Every other scheme gets plain TCP. Either way you get back the same
-`Reader.t` and `Writer.t`, so the code using the connection does not change.
+verified, through OpenSSL on the socket itself. Every other scheme gets plain TCP.
+Either way you get back the same `Chunk_reader.t` and `Writer.t`, so the code
+using the connection does not change.
 
 ## Installation
 
@@ -26,13 +27,17 @@ open Core
 open Async
 
 let get url =
-  Async_uri.with_connection url (fun { r; w; _ } ->
+  Async_uri.Chunked.with_connection url (fun { r; w; _ } ->
     Writer.writef
       w
       "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n"
       (Uri.path_and_query url)
       (Option.value_exn (Uri.host url));
-    Reader.contents r)
+    let answer = Buffer.create 4096 in
+    Async_uri.Chunk_reader.read_one_chunk_at_a_time r ~handle_chunk:(fun buf ~pos ~len ->
+      Buffer.add_string answer (Bigstring.To_string.sub buf ~pos ~len);
+      return `Continue)
+    >>| fun _ -> Buffer.contents answer)
 ;;
 
 let main () = get (Uri.of_string "https://example.com/") >>| print_string
@@ -66,39 +71,6 @@ address always fails.
 It is safe to share one long-lived `?interrupt`, such as a shutdown signal,
 between any number of connections: nothing stays attached to it after a
 connection is made.
-
-### Reconnecting
-
-`Async_uri.Persistent` is
-[`Persistent_connection_kernel`](https://github.com/janestreet/async_kernel)
-over this connection type. It reconnects whenever the connection is lost:
-
-```ocaml
-let persistent url =
-  Async_uri.Persistent.create
-    ~server_name:(Uri.to_string url)
-    ~connect:(fun url ->
-      Monitor.try_with_or_error (fun () -> Async_uri.connect url))
-    (fun () -> Deferred.Or_error.return url)
-;;
-```
-
-### Serving TLS
-
-`listen_ssl` starts a `Tcp.Server` whose handler receives the established TLS
-connection:
-
-```ocaml
-let serve () =
-  Async_uri.listen_ssl
-    ~crt_file:"server.pem"
-    ~key_file:"server.key"
-    ~on_handler_error:`Raise
-    Tcp.Where_to_listen.of_port_chosen_by_os
-    (fun _addr _conn r w ->
-       Reader.lines r |> Pipe.iter_without_pushback ~f:(Writer.write_line w))
-;;
-```
 
 ### Async RPC
 
